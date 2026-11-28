@@ -21,7 +21,9 @@
  *   | ON          | |             | |             | |             |
  *   +-------------+ +-------------+ +-------------+ +-------------+
  *   (3 rows)
- *   Tap a tile -> homeassistant.toggle. Tiles are configured in TILE_CFG.
+ *   Tiles are configured in TILE_CFG: TOGGLE (tap -> homeassistant.toggle) or COVER (buttons ▲ ■ ▼ ->
+ *   cover.open/stop/close). *_GROUP variants control an HA group entity and are drawn with a black header
+ *   and a thick frame, so group tiles are easy to tell apart from individual ones.
  *   Returns to screen 1 after SCREEN2_TIMEOUT_MS without touch.
  *
  * Data source (Home Assistant, REST API):
@@ -78,15 +80,34 @@ static const char *ENTITY_LINE[3] = {
 static const char *ENTITY_WEATHER = "input_text.desk_weather_line";
 static const char *ENTITY_CLOCK   = "sensor.desk_clock_line";   // fallback only
 
-// Screen 2 tiles: any entity that supports homeassistant.toggle (light, switch, fan, input_boolean, ...)
-// Max 12 tiles (4 columns x 3 rows). Add a line to add a tile. Long labels wrap to 2 lines.
+// Screen 2 tiles (max 12 = 4 columns x 3 rows), in display order.
+//   TOGGLE(entity, label)        - light / switch / fan / input_boolean: tap = toggle
+//   COVER(entity, label)         - roller blind: buttons ▲ open, ■ stop, ▼ close (+ position in %)
+//   TOGGLE_GROUP / COVER_GROUP   - same, for an HA group entity (e.g. a "Cover group" helper);
+//                                  drawn with a black header so groups stand out from single devices
+enum TileKind : uint8_t { TILE_TOGGLE, TILE_COVER };
 struct TileCfg {
     const char *entity;
     const char *label;
+    TileKind kind;
+    bool group;
 };
+#define TOGGLE(e, l)       {e, l, TILE_TOGGLE, false}
+#define TOGGLE_GROUP(e, l) {e, l, TILE_TOGGLE, true}
+#define COVER(e, l)        {e, l, TILE_COVER, false}
+#define COVER_GROUP(e, l)  {e, l, TILE_COVER, true}
+
 static const TileCfg TILE_CFG[] = {
-    {"light.light_garage_entrance_sonoff_light", "Światło garaż"},
-    {"light.light_main_entrance_sonoff_light", "Światło wejścia"},
+    TOGGLE("light.light_garage_entrance_sonoff_light", "Światło garaż"),
+    TOGGLE("light.light_main_entrance_sonoff_light", "Światło wejścia"),
+    // Cover groups (HA "Cover group" helpers). Group header fits ~188 px of text.
+    COVER_GROUP("cover.rolety_dol", "Rolety dół"),              // roleta_1, 2, 3, 4, 6
+    COVER_GROUP("cover.rolety_gora", "Rolety góra"),            // roleta_7 .. 12
+    COVER_GROUP("cover.rolety_wszystkie", "Wszystkie"),         // roleta_1 .. 13
+    // Single covers (no position reported, open/stop/close only), e.g.:
+    // COVER("cover.roleta_4", "Salon Las"),
+    // COVER("cover.roleta_5", "Salon Taras Drzwi"),
+    // COVER("cover.roleta_13", "Kotłownia"),
 };
 
 // Battery
@@ -191,7 +212,8 @@ static int lastFullRefreshHour = -1;
 static String haHost;                           // resolved host (IP for .local names)
 
 struct TileState {
-    String state;       // "on" / "off" / "" (unknown)
+    String state;       // "on"/"off" (toggle), "open"/"closed"/"opening"/"closing" (cover), "" = unknown
+    int position;       // cover position 0..100, -1 = not reported
     String note;        // temporary message instead of the state ("przełączam...", "błąd")
     bool stale;         // last poll failed
     bool dirty;
@@ -350,34 +372,124 @@ static void wrapTwoLines(const GFXfont *font, const String &text, int32_t maxWid
     l2 = fitText(font, text.substring(cut + 1), maxWidth);
 }
 
+// ---------- Tile rendering (composed in a PSRAM framebuffer, pushed in one pass) ----------
+static uint8_t *fb = nullptr;                 // EPD_WIDTH x EPD_HEIGHT, 4 bpp
+
+static void fbFill(int32_t x, int32_t y, int32_t w, int32_t h, uint8_t level)
+{
+    epd_fill_rect(x, y, w, h, level * 17, fb);
+}
+
+static void fbFrame(const Rect_t &r, int32_t t)
+{
+    fbFill(r.x, r.y, r.width, t, 0);
+    fbFill(r.x, r.y + r.height - t, r.width, t, 0);
+    fbFill(r.x, r.y, t, r.height, 0);
+    fbFill(r.x + r.width - t, r.y, t, r.height, 0);
+}
+
+// Text into the framebuffer; `bg` must match the gray level under the text
+static void fbText(const GFXfont *font, const String &text, int32_t x, int32_t y, uint8_t fg, uint8_t bg)
+{
+    if (text.length() == 0) return;
+    FontProperties props = {};
+    props.fg_color = fg;
+    props.bg_color = bg;
+    props.fallback_glyph = 0;
+    props.flags = 0;
+    write_mode(font, text.c_str(), &x, &y, fb, BLACK_ON_WHITE, &props);
+}
+
+// Copy a framebuffer area to the panel (x and width must be even)
+static void fbPush(const Rect_t &r)
+{
+    int32_t bw = r.width / 2;
+    uint8_t *buf = (uint8_t *)malloc((size_t)bw * r.height);
+    if (!buf) return;
+    for (int32_t y = 0; y < r.height; y++)
+        memcpy(buf + y * bw, fb + (r.y + y) * (EPD_WIDTH / 2) + r.x / 2, bw);
+    epd_draw_grayscale_image(r, buf);
+    free(buf);
+}
+
+#define COVER_BAR_H 46          // height of the ▲ ■ ▼ button bar at the bottom of a cover tile
+#define GROUP_HEAD_H 40         // black header of group tiles
+
+static String coverStateText(const TileState &t)
+{
+    if (t.state == "opening") return "otwiera się...";
+    if (t.state == "closing") return "zamyka się...";
+    if (t.state == "closed") return "zamknięta";
+    if (t.state == "open") return t.position >= 0 && t.position < 100 ? String("otwarta ") + t.position + "%" : String("otwarta");
+    return "niedostępna";
+}
+
+static void drawCoverButtons(const Rect_t &r, bool group)
+{
+    int32_t y0 = r.y + r.height - COVER_BAR_H;
+    int32_t t = group ? 4 : 2;
+    fbFill(r.x, y0, r.width, 2, 0);                                  // separator above the bar
+    int32_t cw = r.width / 3;
+    fbFill(r.x + cw, y0, 2, COVER_BAR_H - t, 0);                     // dividers
+    fbFill(r.x + 2 * cw, y0, 2, COVER_BAR_H - t, 0);
+    int32_t cy = y0 + COVER_BAR_H / 2;
+    int32_t s = 12;                                                   // icon half-size
+    int32_t cx0 = r.x + cw / 2, cx1 = r.x + cw + cw / 2, cx2 = r.x + 2 * cw + cw / 2;
+    epd_fill_triangle(cx0, cy - s, cx0 - s, cy + s - 2, cx0 + s, cy + s - 2, 0, fb);      // ▲ open
+    fbFill(cx1 - s + 2, cy - s + 2, 2 * s - 4, 2 * s - 4, 0);                           // ■ stop
+    epd_fill_triangle(cx2, cy + s, cx2 - s, cy - s + 2, cx2 + s, cy - s + 2, 0, fb);      // ▼ close
+}
+
 static void drawTile(int i, bool clearFirst)
 {
-    Rect_t r = tileRect(i);
-    if (clearFirst) epd_clear_area(r);
-
     TileState &t = tiles[i];
-    bool on = t.state == "on";
-    bool known = on || t.state == "off";
-    bool gray = t.stale || !known;
-
-    if (on) fillRect(r.x, r.y, r.width, r.height, TILE_ON_FILL);
-    frameRect(r, on ? 6 : 2);
-
+    if (!fb) { t.dirty = false; return; }     // PSRAM framebuffer missing: don't retry (and power the panel) every tick
+    Rect_t r = tileRect(i);
+    const TileCfg &c = TILE_CFG[i];
     const int32_t pad = 14, inner = r.width - 2 * pad;
-    String l1, l2;
-    wrapTwoLines(&PlSans, TILE_CFG[i].label, inner, l1, l2);
-    int32_t y1 = r.y + pad + PlSans.ascender;
-    drawText(&PlSans, l1, r.x + pad, y1, gray);
-    drawText(&PlSans, l2, r.x + pad, y1 + PlSans.advance_y, gray);
 
-    String st;
-    const GFXfont *f = &PlSans;
-    if (t.note.length()) st = t.note;
-    else if (on) { st = "ON"; f = &PlSansBold; }
-    else if (known) st = "OFF";
-    else st = "niedostępne";
-    drawText(f, fitText(f, st, inner), r.x + pad, r.y + r.height - 16, gray && t.note.length() == 0);
+    bool on = c.kind == TILE_TOGGLE && t.state == "on";
+    bool known = c.kind == TILE_TOGGLE ? (on || t.state == "off") : t.state.length() > 0;
+    bool gray = t.stale || !known;
+    uint8_t bodyBg = on ? TILE_ON_FILL : 15;
 
+    fbFill(r.x, r.y, r.width, r.height, 15);
+    if (on) fbFill(r.x, r.y, r.width, r.height, TILE_ON_FILL);
+
+    // Label: groups get a black header with white text, single devices plain text
+    if (c.group) {
+        fbFill(r.x, r.y, r.width, GROUP_HEAD_H, 0);
+        fbText(&PlSans, fitText(&PlSans, c.label, inner), r.x + pad, r.y + 29, 15, 0);
+    } else if (c.kind == TILE_COVER) {
+        fbText(&PlSans, fitText(&PlSans, c.label, inner), r.x + pad, r.y + pad + PlSans.ascender, gray ? GRAY : 0, bodyBg);
+    } else {
+        String l1, l2;
+        wrapTwoLines(&PlSans, c.label, inner, l1, l2);
+        int32_t y1 = r.y + pad + PlSans.ascender;
+        fbText(&PlSans, l1, r.x + pad, y1, gray ? GRAY : 0, bodyBg);
+        fbText(&PlSans, l2, r.x + pad, y1 + PlSans.advance_y, gray ? GRAY : 0, bodyBg);
+    }
+
+    if (c.kind == TILE_COVER) {
+        String st = t.note.length() ? t.note : coverStateText(t);
+        fbText(&PlSans, fitText(&PlSans, st, inner), r.x + pad, r.y + r.height - COVER_BAR_H - 12,
+               (gray && !t.note.length()) ? GRAY : 0, 15);
+        drawCoverButtons(r, c.group);
+    } else {
+        String st;
+        const GFXfont *f = &PlSans;
+        if (t.note.length()) st = t.note;
+        else if (on) { st = "ON"; f = &PlSansBold; }
+        else if (known) st = "OFF";
+        else st = "niedostępne";
+        fbText(f, fitText(f, st, inner), r.x + pad, r.y + r.height - 16, (gray && !t.note.length()) ? GRAY : 0, bodyBg);
+    }
+
+    // Frame: groups thick (6 px), single devices thin (2 px); "on" toggles thick too
+    fbFrame(r, c.group ? 6 : (on ? 6 : 2));
+
+    if (clearFirst) epd_clear_area(r);
+    fbPush(r);
     t.dirty = false;
 }
 
@@ -644,14 +756,15 @@ static bool haRequest(const char *method, const String &path, const String &body
     return true;
 }
 
-// Read the state of one entity
-static bool fetchState(const char *entity, String &out, String &err, bool &connErr)
+// Read the state (and cover position, if `pos` is given) of one entity
+static bool fetchState(const char *entity, String &out, String &err, bool &connErr, int *pos = nullptr)
 {
     String payload;
     if (!haRequest("GET", String("/api/states/") + entity, "", payload, err, connErr)) return false;
 
     JsonDocument filter;
     filter["state"] = true;
+    if (pos) filter["attributes"]["current_position"] = true;
     JsonDocument doc;
     DeserializationError jerr = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
     if (jerr) { err = "JSON"; return false; }
@@ -661,16 +774,19 @@ static bool fetchState(const char *entity, String &out, String &err, bool &connE
 
     out = state;
     if (out == "unknown" || out == "unavailable") out = "";
+    if (pos) *pos = doc["attributes"]["current_position"].is<int>() ? doc["attributes"]["current_position"].as<int>() : -1;
     return true;
 }
 
 // ---------- Tiles (screen 2) ----------
-static void setTileState(int i, const String &state, bool stale)
+static void setTileState(int i, const String &state, bool stale, int position = -2)
 {
     TileState &t = tiles[i];
-    if (t.state != state || t.stale != stale || t.note.length()) {
+    if (position == -2) position = t.position;                // -2 = keep
+    if (t.state != state || t.stale != stale || t.position != position || t.note.length()) {
         t.state = state;
         t.stale = stale;
+        t.position = position;
         t.note = "";
         t.dirty = true;
     }
@@ -683,9 +799,11 @@ static void pollTiles()
     bool connErr = false;
     for (int i = 0; i < TILE_COUNT; i++) {
         String v, err;
-        if (!connErr && fetchState(TILE_CFG[i].entity, v, err, connErr)) {
+        int pos = -1;
+        bool isCover = TILE_CFG[i].kind == TILE_COVER;
+        if (!connErr && fetchState(TILE_CFG[i].entity, v, err, connErr, isCover ? &pos : nullptr)) {
             if (v != tiles[i].state) Serial.printf("[Tile %d] %s = %s\n", i, TILE_CFG[i].entity, v.c_str());
-            setTileState(i, v, false);
+            setTileState(i, v, false, isCover ? pos : -1);
         } else {
             setTileState(i, tiles[i].state, true);   // keep last known state, grayed
         }
@@ -724,6 +842,33 @@ static void toggleTile(int i)
     t.dirty = true;
     lastTilePoll = millis();
     tilePollDelay = 1500;
+}
+
+// Cover buttons: 0 = open, 1 = stop, 2 = close
+static void coverAction(int i, int button)
+{
+    static const char *SERVICE[3] = {"open_cover", "stop_cover", "close_cover"};
+    static const char *NOTE[3] = {"otwieranie...", "stop", "zamykanie..."};
+    TileState &t = tiles[i];
+    Serial.printf("[Tile %d] cover.%s %s\n", i, SERVICE[button], TILE_CFG[i].entity);
+    lastTilePoll = millis();
+    if (WiFi.status() != WL_CONNECTED) {
+        t.note = "brak WiFi";
+        t.dirty = true;
+        tilePollDelay = 3000;
+        return;
+    }
+    String payload, err;
+    bool connErr;
+    String body = String("{\"entity_id\":\"") + TILE_CFG[i].entity + "\"}";
+    if (!haRequest("POST", String("/api/services/cover/") + SERVICE[button], body, payload, err, connErr)) {
+        Serial.printf("[Tile %d] cover action failed: %s\n", i, err.c_str());
+        t.note = "błąd";
+    } else {
+        t.note = NOTE[button];
+    }
+    t.dirty = true;
+    tilePollDelay = 2000;                     // show the real state (opening/closing/position) soon
 }
 
 // Publish the battery state to HA (creates/updates sensor.ha_display_battery)
@@ -961,6 +1106,10 @@ void setup()
     setupWatchdog();
     epd_init();
 
+    fb = (uint8_t *)ps_malloc(EPD_WIDTH * EPD_HEIGHT / 2);
+    if (fb) memset(fb, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
+    for (int i = 0; i < TILE_MAX; i++) tiles[i].position = -1;
+
     if (!secretsFilled()) {
         setField(F_STATUS, "Uzupełnij secrets.h (WiFi i token HA) i wgraj ponownie");
         drawFull();
@@ -1029,7 +1178,13 @@ void loop()
             full = true;                     // and redraw the whole screen (clears ghosting)
         } else {
             int i = tileAt(tx, ty);
-            if (i >= 0) toggleTile(i);
+            if (i >= 0 && TILE_CFG[i].kind == TILE_COVER) {
+                Rect_t r = tileRect(i);
+                if (ty >= r.y + r.height - COVER_BAR_H - 8) {          // button bar (+ small margin)
+                    int b = (tx - r.x) * 3 / r.width;
+                    coverAction(i, b < 0 ? 0 : (b > 2 ? 2 : b));
+                }
+            } else if (i >= 0) toggleTile(i);
             else tilePollDelay = 0;          // tap outside tiles: refresh states
         }
     }
