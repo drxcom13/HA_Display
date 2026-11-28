@@ -20,20 +20,25 @@ pio device monitor               # log, 115200, z esp32_exception_decoder
 | Ścieżka | Zawartość |
 |---|---|
 | `src/main.cpp` | cały firmware (jeden plik, sekcje opisane niżej) |
-| `src/plsans.h`, `plsans_bold.h`, `plclock.h` | fonty GFXfont z polskimi znakami (DejaVu Sans 13 pt / Bold 16 pt / Bold 60 pt tylko cyfry) |
+| `src/plsans.h`, `plsans_bold.h` | fonty GFXfont z polskimi znakami (DejaVu Sans 13 pt / Bold 16 pt); `plclock.h` (dawny zegar) nie jest dołączany |
 | `src/secrets.h` | WiFi, adres HA, token – **nigdy nie commituj** (jest w `.gitignore`); wzór w `secrets.example.h` |
 | `scripts/fontconvert_pil.py` | generator fontów (Pillow, bez freetype-py), format zgodny z `font.c` |
 | `docs/` | podglądy ekranów (PNG) |
 
 ## Architektura `src/main.cpp`
 
-- **Konfiguracja na początku pliku**: encje HA, `TILE_CFG` (kafelki), interwały, progi baterii.
-- **Ekran 1 (info)**: tablica `fields[]` (`Field` = obszar `Rect_t` + font + tekst + flagi `dirty`/`gray`). `setField()` ustawia `dirty` tylko przy zmianie, a `drawDirty()` odświeża częściowo tylko zmienione pola.
-- **Ekran 2 (kafelki)**: siatka 4×3. `TileCfg` ma rodzaje `TILE_TOGGLE` i `TILE_COVER`, flaga `group` daje czarny nagłówek i grubą ramkę. Makra `TOGGLE`, `TOGGLE_GROUP`, `COVER`, `COVER_GROUP`. Kafelki rysuje się do framebuffera w PSRAM (`fb`, funkcje `fbFill`, `fbText`, `fbFrame`), a na panel wysyła je `fbPush()` jednym przebiegiem.
-- **Przełączanie ekranów**: ikona w prawym górnym rogu (`NAV_ICON`). Po `SCREEN2_TIMEOUT_MS` bez dotyku powrót na ekran 1.
+- **Konfiguracja na początku pliku**: encje HA, `TILE_CFG` (ekran 2), `COVER_CFG` (ekran 3), `ENTITY_GRID_*` / `ENTITY_PV_*` (ekran 4), interwały, progi baterii.
+- **Ekrany** (`enum Screen`): `SCREEN_INFO`, `SCREEN_TILES`, `SCREEN_COVERS`, `SCREEN_ENERGY`. Treść kończy się na x 856, a prawa kolumna to ikony nawigacji.
+- **Ekran 1 (info)**: tablica `fields[]` (`Field` = obszar `Rect_t` + font + tekst + flagi `dirty`/`gray` + `scale`). `setField()` ustawia `dirty` tylko przy zmianie, a `drawDirty()` odświeża częściowo tylko zmienione pola. Pola z `scale` 1 rysują się w trybie bezpośrednim. Dzień i data mają `scale` 2 i idą przez framebuffer (`drawFieldScaled`). Bateria jest rysowana w polu statusu (`drawBatteryAt`), więc zmiana baterii ustawia `fields[F_STATUS].dirty`.
+- **Ekrany 2–4** i ikony nawigacji rysuje się do framebuffera w PSRAM (`fb`, funkcje `fbFill`, `fbText`, `fbFrame`), a na panel wysyła je `fbPush()` jednym przebiegiem. `fbTextScaled()` rysuje tekst 2× większy: renderuje go 1:1 do `fbScratch` i powiela piksele.
+  - Ekran 2: siatka 4×3, `drawToggleTile()`, stany w `tiles[]`.
+  - Ekran 3: jedna kolumna wierszy (maks. 5), `drawCoverTile()`, stany w `covers[]`, przyciski `COVER_BTN_W` po prawej.
+  - `TileCfg` = encja + etykieta + flaga `group` (przełącznik: czarny nagłówek; roleta: jasnoszare pole nazwy `GROUP_FILL`; oba z grubą ramką). Makra `TOGGLE`, `TOGGLE_GROUP`, `COVER`, `COVER_GROUP`.
+- **Ekran 4 (energia)**: `EnergyData en`. Stany liczników o pełnych godzinach (`impAt`, `expAt`, `pvAt`) pobiera w tle `energyBackground()` → `fetchHourReadings()` (`/api/history/period`, jedno zapytanie na godzinę). Bieżące wartości `fetchEnergyNow()` czyta tylko na ekranie 4. `drawEnergy()` składa dwa bloki (`EN_TODAY` – pola 2×2 z dużymi liczbami, `EN_CHART`) i wysyła tylko te, których hash (`fbHash`) się zmienił.
+- **Przełączanie ekranów**: na każdym ekranie cztery ikony przy prawej krawędzi (`drawNavColumn`, `navAt`, stałe `NAV_*`; indeks ikony = wartość `Screen`, bieżąca jest odwrócona). `enterScreen()` czyta świeże dane przed rysowaniem. Powrót na ekran 1 po `SCREEN_TIMEOUT_MS` (energia: `ENERGY_TIMEOUT_MS`).
 - **Dane z HA**: REST API (`haRequest()`, `fetchState()`), odpytywanie co 5 min. Przy błędzie odstępy rosną: 1 → 2 → 5 min, po pierwszym błędzie połączenia reszta zapytań w rundzie jest pomijana. Dane są podmieniane tylko wtedy, gdy uda się pobrać cały komplet. Kopia leży w NVS (`Preferences`, `loadCache`/`saveCache`).
 - **Nieaktualne dane** (> `STALE_AFTER_S` albo z poprzedniego dnia) są rysowane na szaro. Status pokazuje wiek danych.
-- **Zegar z NTP** (`TZ_INFO` Europe/Warsaw). `sensor.desk_clock_line` służy tylko jako zapas, zanim czas zsynchronizuje się z NTP.
+- **Czas z NTP** (`TZ_INFO` Europe/Warsaw); ekran 1 pokazuje tylko dzień i datę (bez zegara). `sensor.desk_clock_line` służy tylko jako zapas dnia i daty, zanim czas zsynchronizuje się z NTP.
 - **Bateria**: GPIO14 (`BATT_PIN`), dzielnik 1:2. Na czas pomiaru musi być włączone `epd_poweron()` (POWER_EN). Wynik jest uśredniany, a raport idzie do HA jako `sensor.ha_display_battery` (POST `/api/states/...`).
 - **Odporność**: nieblokujące łączenie z WiFi (`superviseWiFi`), restart po 30 min bez WiFi, task watchdog `WDT_TIMEOUT_S`.
 
@@ -41,7 +46,7 @@ pio device monitor               # log, 115200, z esp32_exception_decoder
 
 - **E-paper**: unikaj częstych odświeżeń. Rysuj tylko to, co się zmieniło (`dirty`), a pełne odświeżenie (`drawFull`, `epd_clear`) rób raz na godzinę i przy zmianie ekranu. `epd_poweron()`/`epd_poweroff()` obejmują każdą serię rysowania.
 - **Grafika 4 bpp**: `epd_draw_grayscale_image` i `fbPush` pakują 2 piksele w bajt, więc **x i szerokość obszarów muszą być parzyste**, inaczej obraz się przesunie.
-- **Tekst w trybie bezpośrednim** (`write_mode(..., NULL, BLACK_ON_WHITE, ...)`) tylko przyciemnia ekran, więc tło musi być białe. W framebufferze tekst nadpisuje piksele: podaj `bg` równe kolorowi tła pod tekstem (np. `TILE_ON_FILL` albo 0 w czarnym nagłówku).
+- **Tekst w trybie bezpośrednim** (`write_mode(..., NULL, BLACK_ON_WHITE, ...)`) tylko przyciemnia ekran, więc tło musi być białe. W framebufferze tekst nadpisuje piksele: podaj `bg` równe kolorowi tła pod tekstem (np. `TILE_ON_FILL`, `GROUP_FILL` albo 0 w czarnym nagłówku). Unikaj białego tekstu na czarnym tle – na panelu jest mało czytelny.
 - **Fonty** zawierają tylko zakresy ASCII, Latin-1, Latin Extended-A i kilka znaków typograficznych. Brakujące znaki (np. emoji, ▲) się nie rysują. Strzałki rolet są rysowane jako trójkąty `epd_fill_triangle`. Nowe znaki dodasz, generując font skryptem z `scripts/`.
 - **Pętla główna nie może blokować**: tyka co 20 ms, dotyk jest odpytywany co 300 ms (ograniczenie GT911), a każde zapytanie HTTP ma timeout 4–5 s i resetuje watchdog.
 - Statyczne tablice i proste struktury: kod ma się kompilować w gnu++11, więc nie używaj domyślnych inicjalizatorów pól w strukturach inicjalizowanych agregatowo.
@@ -50,12 +55,13 @@ pio device monitor               # log, 115200, z esp32_exception_decoder
 ## Home Assistant (konfiguracja jest w HA, nie w repo)
 
 - Serwer: `http://192.168.1.10:8123` (w `secrets.h`), token długoterminowy „HA_Display”.
-- Encje czytane przez firmware: `input_text.desk_calendar_line_1..3`, `input_text.desk_weather_line`, `sensor.desk_clock_line`. Encje kafelków są w `TILE_CFG`.
+- Encje czytane przez firmware: `input_text.desk_calendar_line_1..3`, `input_text.desk_weather_line`, `sensor.desk_clock_line`. Encje kafelków są w `TILE_CFG` i `COVER_CFG`, a energii w `ENTITY_GRID_*` / `ENTITY_PV_*` (te same liczniki co panel Energia w HA).
+- Grupy rolet to pomocnicy „Grupa rolet”: `cover.rolety_dol` (roleta 1, 2, 3, 4, 6), `cover.rolety_gora` (7–12), `cover.rolety_wszystkie` (1–13). Nie używaj `cover.roleta_N_modbus` (brak stopu).
 - Automatyzacje w HA:
   - *EPD: aktualizuj linie wyświetlacza* (`epd_desk_lines`): co 15 min `calendar.get_events` z `calendar.xmain` i `weather.get_forecasts` z `weather.forecast_homeonpc` są formatowane po polsku i zapisywane do `input_text.*`.
   - *EPD: odśwież kalendarz co 15 min* (`epd_refresh_calendar`): Remote Calendar (iCal z Google) domyślnie odświeża się co 24 h.
-- Zmiana nazwy encji w HA wymaga zmiany stałych `ENTITY_*` / `TILE_CFG` w `main.cpp`.
+- Zmiana nazwy encji w HA wymaga zmiany stałych `ENTITY_*` / `TILE_CFG` / `COVER_CFG` w `main.cpp`.
 
 ## Do zrobienia
 
-Aktualna lista jest w README (sekcja „Do zrobienia”): automatyzacje rolet, ekran zużycia energii, tryb uśpienia dla dłuższej pracy na baterii.
+Aktualna lista jest w README (sekcja „Do zrobienia”): automatyzacje rolet, tryb uśpienia dla dłuższej pracy na baterii.

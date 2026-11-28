@@ -1,45 +1,62 @@
 /**
  * HA_Display - LilyGo T5 4.7" (EPD47, ESP32-S3) Home Assistant desk display
  *
- * Two screens (960x540, landscape), switched with the icon in the top-right corner:
+ * Four screens (960x540, landscape). Every screen has a column of navigation icons along the right edge:
+ * home (Info), bulb (Sterowanie), roller blind (Rolety), lightning (Energia); the current one is inverted.
+ * Content ends at x 856, left of the icons.
  *
- * Screen 1 - info                                   [grid icon -> screen 2]
- *   [ 13:51 ]          Niedziela
- *                      15 listopada 2026
+ * Screen 1 - info                                                     [home]
+ *   SOBOTA                                (day and date drawn 2x)
+ *   28 listopada 2026                                                 [bulb]
  *   6°C częściowe zachm.  |  jutro 8/2°C pochmurno
- *   ------------------------------------------------
+ *   ------------------------------------------                        [blind]
  *   Najbliższe wydarzenia
- *   pon 23.11  Wywóz: Zmieszane
+ *   pon 23.11  Wywóz: Zmieszane                                       [lightning]
  *   wt 24.11  Wywóz: Bio
- *   czw 26.11  Wywóz: Wielkogabaryty
- *   Aktualizacja 13:50  ·  WiFi -58 dBm
+ *   Aktualizacja 13:50  ·  WiFi -58 dBm  [battery] 85%
  *
- * Screen 2 - control tiles (4x3, max 12)            [calendar icon -> screen 1]
- *   +-------------+ +-------------+ +-------------+ +-------------+
- *   | Światło     | |             | |             | |             |
- *   | garaż       | |             | |             | |             |
- *   | ON          | |             | |             | |             |
- *   +-------------+ +-------------+ +-------------+ +-------------+
- *   (3 rows)
- *   Tiles are configured in TILE_CFG: TOGGLE (tap -> homeassistant.toggle) or COVER (buttons ▲ ■ ▼ ->
- *   cover.open/stop/close). *_GROUP variants control an HA group entity and are drawn with a black header
- *   and a thick frame, so group tiles are easy to tell apart from individual ones.
- *   Returns to screen 1 after SCREEN2_TIMEOUT_MS without touch.
+ * Screen 2 "Sterowanie" - toggle tiles (4x3, max 12), configured in TILE_CFG
+ *   +-----------+ +-----------+ +-----------+ +-----------+
+ *   | Światło   | |           | |           | |           |
+ *   | garaż     | |           | |           | |           |
+ *   | ON        | |           | |           | |           |
+ *   +-----------+ +-----------+ +-----------+ +-----------+
+ *   (3 rows) Tap a tile -> homeassistant.toggle.
+ *
+ * Screen 3 "Rolety" - one row per cover (max 5), configured in COVER_CFG
+ *   +----------------------------------------+------+------+------+
+ *   | Rolety dół                   zamknięta |  ▲   |  ■   |  ▼   |
+ *   +----------------------------------------+------+------+------+
+ *   Buttons -> cover.open_cover / stop_cover / close_cover. Tapping the name does nothing.
+ *
+ * *_GROUP tiles control an HA group entity: toggle groups have a black header, cover groups a light gray
+ * name area; both have a thick frame, so groups are easy to tell apart from single devices.
+ *
+ * Screen 4 "Energia" - today's energy balance and PV production
+ *   [Produkcja PV      ] [Zużycie domu      ]   2x2 boxes: kWh today (2x font) + power now
+ *   [Pobór z sieci     ] [Oddanie do sieci  ]
+ *   hourly bars: consumption (black) and PV production (gray)
+ *   Daily values = meter now - meter at midnight. Meter readings at each full hour come from the HA history
+ *   API (one small request per hour, fetched in the background), so the chart is complete after a reboot.
+ *
+ * Screens 2-4 return to screen 1 after SCREEN_TIMEOUT_MS (energy: ENERGY_TIMEOUT_MS) without touch.
  *
  * Data source (Home Assistant, REST API):
  *   input_text.desk_calendar_line_1..3  - filled by automation "EPD: aktualizuj linie wyświetlacza"
  *   input_text.desk_weather_line        - same automation (Met.no)
- *   sensor.desk_clock_line              - fallback clock, used only until NTP time is available
- *   TILE_CFG entities (screen 2)        - polled every TILE_POLL_MS while screen 2 is shown
+ *   sensor.desk_clock_line              - fallback day/date, used only until NTP time is available
+ *   TILE_CFG / COVER_CFG entities       - polled every TILE_POLL_MS while screen 2 / 3 is shown
+ *   ENTITY_GRID_* / ENTITY_PV_*         - every ENERGY_POLL_MS while screen 4 is shown, history hourly
  *
  * Battery: voltage on BATT_PIN (GPIO14, 1:2 divider; POWER_EN must be on while measuring), averaged,
- *          shown top-right on both screens, reported to HA as sensor.ha_display_battery every 5 min.
+ *          shown in the screen 1 status line, reported to HA as sensor.ha_display_battery every 5 min.
  *
- * Touch (GT911): icon -> switch screen; screen 1 elsewhere -> fetch HA data now + full redraw;
- *                screen 2 tile -> toggle entity.
+ * Touch (GT911): right column -> switch screen (current icon: fresh data + full redraw);
+ *                screen 1 elsewhere -> fetch HA data now + full redraw;
+ *                screens 2-4: tile / button -> action, empty area -> refresh.
  *
- * Clock comes from NTP (Europe/Warsaw, incl. DST), so it ticks exactly on the minute
- * without polling HA. Fonts (plsans*.h, plclock.h) include Polish characters.
+ * Time comes from NTP (Europe/Warsaw, incl. DST); the date changes at midnight without polling HA.
+ * Fonts (plsans*.h) include Polish characters.
  *
  * Connection loss handling:
  *   - last good data is kept on screen and stored in flash (NVS), so it survives a reboot
@@ -68,7 +85,6 @@
 #include "epd_driver.h"
 #include "plsans.h"
 #include "plsans_bold.h"
-#include "plclock.h"
 #include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, HA_HOST_ADDR, HA_PORT_NUM, HA_TOKEN_VALUE (not in git)
 
 // ---------- CONFIG ----------
@@ -80,35 +96,43 @@ static const char *ENTITY_LINE[3] = {
 static const char *ENTITY_WEATHER = "input_text.desk_weather_line";
 static const char *ENTITY_CLOCK   = "sensor.desk_clock_line";   // fallback only
 
-// Screen 2 tiles (max 12 = 4 columns x 3 rows), in display order.
-//   TOGGLE(entity, label)        - light / switch / fan / input_boolean: tap = toggle
-//   COVER(entity, label)         - roller blind: buttons ▲ open, ■ stop, ▼ close (+ position in %)
-//   TOGGLE_GROUP / COVER_GROUP   - same, for an HA group entity (e.g. a "Cover group" helper);
-//                                  drawn with a black header so groups stand out from single devices
-enum TileKind : uint8_t { TILE_TOGGLE, TILE_COVER };
 struct TileCfg {
     const char *entity;
     const char *label;
-    TileKind kind;
-    bool group;
+    bool group;         // HA group entity: drawn black so it stands out from single devices
 };
-#define TOGGLE(e, l)       {e, l, TILE_TOGGLE, false}
-#define TOGGLE_GROUP(e, l) {e, l, TILE_TOGGLE, true}
-#define COVER(e, l)        {e, l, TILE_COVER, false}
-#define COVER_GROUP(e, l)  {e, l, TILE_COVER, true}
 
+// Screen 2 "Sterowanie" (max 12 = 4 columns x 3 rows), in display order.
+//   TOGGLE(entity, label)        - light / switch / fan / input_boolean: tap = homeassistant.toggle
+//   TOGGLE_GROUP(entity, label)  - same, for an HA group entity
+#define TOGGLE(e, l)       {e, l, false}
+#define TOGGLE_GROUP(e, l) {e, l, true}
 static const TileCfg TILE_CFG[] = {
     TOGGLE("light.light_garage_entrance_sonoff_light", "Światło garaż"),
     TOGGLE("light.light_main_entrance_sonoff_light", "Światło wejścia"),
-    // Cover groups (HA "Cover group" helpers). Group header fits ~188 px of text.
+};
+
+// Screen 3 "Rolety" (max 5 rows), in display order.
+//   COVER(entity, label)         - single roller blind: buttons ▲ open, ■ stop, ▼ close
+//   COVER_GROUP(entity, label)   - HA "Cover group" helper
+// The covers report no position, so tiles show only open / closed / opening / closing.
+// Do not use cover.roleta_N_modbus - those entities do not support stop.
+#define COVER(e, l)        {e, l, false}
+#define COVER_GROUP(e, l)  {e, l, true}
+static const TileCfg COVER_CFG[] = {
     COVER_GROUP("cover.rolety_dol", "Rolety dół"),              // roleta_1, 2, 3, 4, 6
     COVER_GROUP("cover.rolety_gora", "Rolety góra"),            // roleta_7 .. 12
+    COVER("cover.roleta_5", "Taras drzwi"),                     // Salon Taras Drzwi, not in the dół / góra groups
+    COVER("cover.roleta_6", "Salon Taras"),
     COVER_GROUP("cover.rolety_wszystkie", "Wszystkie"),         // roleta_1 .. 13
-    // Single covers (no position reported, open/stop/close only), e.g.:
-    // COVER("cover.roleta_4", "Salon Las"),
-    // COVER("cover.roleta_5", "Salon Taras Drzwi"),
-    // COVER("cover.roleta_13", "Kotłownia"),
 };
+
+// Screen 4 "Energia" - same meters as the HA Energy dashboard
+static const char *ENTITY_GRID_IMPORT = "sensor.main_e_import";              // kWh, total (grid -> home)
+static const char *ENTITY_GRID_EXPORT = "sensor.main_e_export";              // kWh, total (home -> grid)
+static const char *ENTITY_GRID_POWER  = "sensor.main_p";                     // W, + import / - export
+static const char *ENTITY_PV_DAY      = "sensor.symo_5_0_3_m_1_energy_day";  // Wh, resets daily; unavailable at night
+static const char *ENTITY_PV_POWER    = "sensor.symo_5_0_3_m_1_ac_power";    // W; unavailable at night
 
 // Battery
 static const char *ENTITY_BATTERY = "sensor.ha_display_battery";   // created/updated by this device via REST API
@@ -127,8 +151,10 @@ static const unsigned long WIFI_RESTART_AFTER_MS = 30UL * 60UL * 1000UL; // rebo
 static const long STALE_AFTER_S                  = 60L * 60L;            // data older than 1 h is "nieaktualne"
 static const int FULL_REFRESH_MINUTE             = 0;                    // full refresh once per hour (anti-ghosting)
 static const uint32_t WDT_TIMEOUT_S              = 120;                  // loop must reset the watchdog within this time
-static const unsigned long TILE_POLL_MS          = 5UL * 1000UL;         // tile state poll (only on screen 2)
-static const unsigned long SCREEN2_TIMEOUT_MS    = 60UL * 1000UL;        // back to screen 1 after no touch
+static const unsigned long TILE_POLL_MS          = 5UL * 1000UL;         // tile state poll (only on screens 2 and 3)
+static const unsigned long SCREEN_TIMEOUT_MS     = 60UL * 1000UL;        // screens 2-3: back to screen 1 after no touch
+static const unsigned long ENERGY_TIMEOUT_MS     = 5UL * 60UL * 1000UL;  // screen 4 stays longer
+static const unsigned long ENERGY_POLL_MS        = 60UL * 1000UL;        // current energy values (only on screen 4)
 static const unsigned long TOUCH_POLL_MS         = 300;                  // GT911 poll interval (LilyGo issue #143)
 static const uint8_t GRAY = 9;                                           // 0 = black, 15 = white
 static const uint8_t TILE_ON_FILL = 12;                                  // light gray background of an "on" tile
@@ -142,53 +168,86 @@ struct Field {
     bool dirty;
     bool gray;
     bool center;        // center text horizontally in the area
+    uint8_t scale;      // 1 = normal; 2 = font drawn twice as big (pixels repeated)
 };
 
 enum {
-    F_CLOCK, F_DAY, F_DATE, F_WEATHER, F_HEADER, F_EV1, F_EV2, F_EV3, F_STATUS, F_COUNT
+    F_DAY, F_DATE, F_WEATHER, F_HEADER, F_EV1, F_EV2, F_EV3, F_STATUS, F_COUNT
 };
 
+// All fields end at x 856, left of the navigation icons (NAV_*). Day and date are drawn 2x.
 static Field fields[F_COUNT] = {
-    /* F_CLOCK   */ {{24, 8, 440, 150}, &PlClock, 140, "--:--", true, false, false},
-    /* F_DAY     */ {{500, 50, 360, 50}, &PlSansBold, 40, "", true, false, false},
-    /* F_DATE    */ {{500, 105, 360, 50}, &PlSans, 36, "", true, false, false},
-    /* F_WEATHER */ {{24, 170, 912, 48}, &PlSans, 36, "", true, false, false},
-    /* F_HEADER  */ {{24, 240, 912, 44}, &PlSansBold, 34, "Najbliższe wydarzenia", true, false, false},
-    /* F_EV1     */ {{24, 292, 912, 52}, &PlSans, 38, "", true, false, false},
-    /* F_EV2     */ {{24, 350, 912, 52}, &PlSans, 38, "", true, false, false},
-    /* F_EV3     */ {{24, 408, 912, 52}, &PlSans, 38, "", true, false, false},
-    /* F_STATUS  */ {{24, 500, 912, 36}, &PlSans, 28, "Uruchamianie...", true, false, false},
+    /* F_DAY     */ {{24, 8, 832, 82}, &PlSansBold, 70, "", true, false, false, 2},
+    /* F_DATE    */ {{24, 92, 832, 72}, &PlSans, 56, "", true, false, false, 2},
+    /* F_WEATHER */ {{24, 170, 832, 48}, &PlSans, 36, "", true, false, false, 1},
+    /* F_HEADER  */ {{24, 240, 832, 44}, &PlSansBold, 34, "Najbliższe wydarzenia", true, false, false, 1},
+    /* F_EV1     */ {{24, 292, 832, 52}, &PlSans, 38, "", true, false, false, 1},
+    /* F_EV2     */ {{24, 350, 832, 52}, &PlSans, 38, "", true, false, false, 1},
+    /* F_EV3     */ {{24, 408, 832, 52}, &PlSans, 38, "", true, false, false, 1},
+    /* F_STATUS  */ {{24, 500, 832, 36}, &PlSans, 28, "Uruchamianie...", true, false, false, 1},   // + battery
 };
 
 #define SEP_X 24
 #define SEP_Y 230
-#define SEP_W 912
+#define SEP_W 832
 #define SEP_H 2
 
-// Battery indicator (left of the screen switch icon): text + battery symbol
-static const Rect_t BATT_AREA = {680, 8, 196, 44};
-#define BATT_ICON_X 828
-#define BATT_ICON_Y 18
+// Battery indicator: drawn in the status line (screen 1), right after the status text
 #define BATT_ICON_W 42
-#define BATT_ICON_H 24
+#define BATT_ICON_H 22
+#define BATT_RESERVE_W 140                             // space kept free for the battery at the end of the status line
 
-// Screen switch icon (top-right) - also the tap zone, with a margin
-static const Rect_t NAV_ICON = {884, 12, 52, 52};
-static const int TOUCH_MARGIN = 16;
+// Navigation icons along the right edge on every screen: home, bulb, roller blind, lightning
+// (index = Screen value). Content ends at x 856; each icon's tap zone is a quarter of the column.
+#define NAV_COUNT 4
+#define NAV_X 872
+#define NAV_SIZE 64
+#define NAV_TOUCH_X 856
+static const int32_t NAV_Y[NAV_COUNT] = {35, 170, 305, 440};   // centred in quarters of the height
+static const Rect_t NAV_AREA = {864, 0, 72, 540};
+
+// Cover list (screen 3): one row per cover, name + state on the left, three buttons on the right
+#define COVER_COLS 1
+#define COVER_ROWS 5
+#define COVER_MAX (COVER_COLS * COVER_ROWS)
+#define COVER_X0 24
+#define COVER_Y0 24
+#define COVER_W 832
+#define COVER_H 88
+#define COVER_GAP_X 0
+#define COVER_GAP_Y 12
+#define COVER_BTN_W 120
+static const uint8_t GROUP_FILL = 13;                   // light gray name area of group rows
+static const int COVER_COUNT = sizeof(COVER_CFG) / sizeof(COVER_CFG[0]);
+static_assert(sizeof(COVER_CFG) / sizeof(COVER_CFG[0]) <= COVER_MAX, "Too many covers (max 5)");
+
+// Energy screen (screen 4): two blocks, each redrawn only when its content changes
+static const Rect_t EN_TODAY = {24, 16, 832, 252};     // 2x2 boxes: kWh today (2x font) + power now
+static const Rect_t EN_CHART = {24, 284, 832, 254};    // hourly bars
+#define EN_BOX_W 408
+#define EN_BOX_H 120
+#define EN_BOX_GAP 16
+#define EN_SLOT_W 34                                    // 24 hours x 34 px = 816
+#define EN_CHART_X0 32                                  // (832 - 816) / 2 + 24
+#define EN_PLOT_TOP 328
+#define EN_PLOT_BOTTOM 500
+static const uint8_t EN_CONS_BAR = 0;                   // consumption in the hourly chart (black)
+static const uint8_t EN_PV_BAR = 8;                     // PV production in the hourly chart (gray)
 
 // Tile grid (screen 2)
 #define TILE_COLS 4
 #define TILE_ROWS 3
 #define TILE_MAX (TILE_COLS * TILE_ROWS)
 #define TILE_X0 24
-#define TILE_Y0 96
-#define TILE_W 216
-#define TILE_H 134
+#define TILE_Y0 24
+#define TILE_W 196
+#define TILE_H 152
 #define TILE_GAP 16
 static const int TILE_COUNT = sizeof(TILE_CFG) / sizeof(TILE_CFG[0]);
 static_assert(sizeof(TILE_CFG) / sizeof(TILE_CFG[0]) <= TILE_MAX, "Too many tiles (max 12)");
 
-enum Screen { SCREEN_INFO, SCREEN_TILES };
+enum Screen { SCREEN_INFO, SCREEN_TILES, SCREEN_COVERS, SCREEN_ENERGY };
+static const char *SCREEN_NAME[NAV_COUNT] = {"info", "tiles", "covers", "energy"};
 
 static const char *DNI[7]    = {"Niedziela", "Poniedziałek", "Wtorek", "Środa", "Czwartek", "Piątek", "Sobota"};
 static const char *MIES[12]  = {"stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca",
@@ -218,15 +277,33 @@ struct TileState {
     bool stale;         // last poll failed
     bool dirty;
 };
-static TileState tiles[TILE_MAX];
-static unsigned long lastTilePoll = 0;
+static TileState tiles[TILE_MAX];              // screen 2
+static TileState covers[COVER_MAX];            // screen 3
+static unsigned long lastTilePoll = 0;         // shared by screens 2 and 3 (only the shown one is polled)
 static unsigned long tilePollDelay = 0;
+
+// Energy (screen 4). Meter readings at full hours h = 0..23 of today; NAN = unknown / unavailable.
+struct EnergyData {
+    int yday;                                  // day of year the hourly readings belong to (-1 = none)
+    bool hourFetched[24];
+    float impAt[24], expAt[24], pvAt[24];      // grid import / export (kWh), PV today (Wh)
+    float impNow, expNow, pvDayNow, pvW, gridW;
+    float pvDayMax;                            // highest PV today reading seen (survives the inverter going offline)
+    time_t nowTs;                              // when the current values were read (0 = never)
+    bool nowStale;                             // last read of the current values failed
+    bool dirty;
+};
+static EnergyData en;
+static unsigned long lastEnergyPoll = 0;
+static unsigned long energyPollDelay = 0;
+static unsigned long lastBoundaryTry = 0;
+static unsigned long boundaryRetryMs = 0;
+static uint32_t energyHash[2] = {0, 0};        // content hash of each block as last pushed
 
 static Screen screen = SCREEN_INFO;
 
 static float battVolt = -1;          // smoothed battery voltage, -1 = not measured yet
 static int battPct = -1;             // percent shown on screen, -1 = unknown
-static bool battDirty = false;
 static unsigned long lastBattRead = 0;
 static unsigned long lastBattReport = 0;
 static unsigned long lastInteractionMs = 0;
@@ -296,12 +373,18 @@ static void drawText(const GFXfont *font, const String &text, int32_t x, int32_t
     write_mode(font, text.c_str(), &x, &y, NULL, BLACK_ON_WHITE, &props);
 }
 
+static void drawFieldScaled(Field &f, bool clearFirst);
+static void drawBatteryAt(int32_t x, int32_t baseline);
+
 static void drawField(Field &f, bool clearFirst = true)
 {
+    if (f.scale > 1) { drawFieldScaled(f, clearFirst); return; }
     if (clearFirst) epd_clear_area(f.area);
-    String t = fitText(f.font, f.text, f.area.width);
+    bool status = &f == &fields[F_STATUS];
+    String t = fitText(f.font, f.text, f.area.width - (status ? BATT_RESERVE_W : 0));
     int32_t x = f.center ? f.area.x + (f.area.width - textWidth(f.font, t)) / 2 : f.area.x;
     drawText(f.font, t, x, f.area.y + f.baseline, f.gray);
+    if (status) drawBatteryAt(x + textWidth(f.font, t) + 20, f.area.y + f.baseline);
     f.dirty = false;
 }
 
@@ -327,26 +410,12 @@ static void frameRect(const Rect_t &r, int32_t t)
     fillRect(r.x + r.width - t, r.y, t, r.height, 0);        // right
 }
 
-// Screen 1 icon: 2x2 tiles (-> control screen). Screen 2 icon: calendar (-> info screen).
-static void drawNavIcon()
+
+static Rect_t coverRect(int i)
 {
-    if (!touchOk) return;
-    const Rect_t &b = NAV_ICON;
-    if (screen == SCREEN_INFO) {
-        int32_t s = (b.width - 8) / 2;
-        fillRect(b.x, b.y, s, s, 0);
-        fillRect(b.x + s + 8, b.y, s, s, 0);
-        fillRect(b.x, b.y + s + 8, s, s, 0);
-        fillRect(b.x + s + 8, b.y + s + 8, s, s, 0);
-    } else {
-        frameRect(b, 3);
-        fillRect(b.x, b.y, b.width, 14, 0);                  // calendar header
-        fillRect(b.x + 12, b.y - 6, 4, 10, 0);               // rings
-        fillRect(b.x + b.width - 16, b.y - 6, 4, 10, 0);
-        for (int r = 0; r < 2; r++)                          // day dots
-            for (int c = 0; c < 3; c++)
-                fillRect(b.x + 8 + c * 14, b.y + 22 + r * 12, 6, 6, 0);
-    }
+    int c = i % COVER_COLS, r = i / COVER_COLS;
+    Rect_t rect = {COVER_X0 + c * (COVER_W + COVER_GAP_X), COVER_Y0 + r * (COVER_H + COVER_GAP_Y), COVER_W, COVER_H};
+    return rect;
 }
 
 static Rect_t tileRect(int i)
@@ -400,6 +469,36 @@ static void fbText(const GFXfont *font, const String &text, int32_t x, int32_t y
     write_mode(font, text.c_str(), &x, &y, fb, BLACK_ON_WHITE, &props);
 }
 
+// Text drawn `scale` times bigger (each pixel repeated): rendered 1:1 into fbScratch, then copied into fb.
+// (x, y) is the baseline start of the big text; only text pixels are written, so fill the background first.
+static uint8_t *fbScratch = nullptr;          // same size as fb
+
+static void fbTextScaled(const GFXfont *font, const String &text, int32_t x, int32_t y, uint8_t fg, uint8_t bg, int scale)
+{
+    if (text.length() == 0 || !fb || !fbScratch) return;
+    const int32_t ox = 2, oy = 4;                             // margin for glyphs reaching past the box
+    int32_t w = min((int32_t)EPD_WIDTH, textWidth(font, text) + 2 * ox + 4);
+    int32_t h = font->advance_y + oy;
+    epd_fill_rect(0, 0, w, h, bg * 17, fbScratch);
+    FontProperties props = {};
+    props.fg_color = fg;
+    props.bg_color = bg;
+    props.fallback_glyph = 0;
+    props.flags = 0;
+    int32_t cx = ox, cy = font->ascender + oy;
+    write_mode(font, text.c_str(), &cx, &cy, fbScratch, BLACK_ON_WHITE, &props);
+
+    int32_t left = x - ox * scale, top = y - (font->ascender + oy) * scale;
+    for (int32_t py = 0; py < h; py++) {
+        const uint8_t *row = fbScratch + py * (EPD_WIDTH / 2);
+        for (int32_t px = 0; px < w; px++) {
+            uint8_t b = row[px / 2];
+            uint8_t v = (px & 1) ? (b >> 4) : (b & 0x0F);
+            if (v != bg) epd_fill_rect(left + px * scale, top + py * scale, scale, scale, v * 17, fb);
+        }
+    }
+}
+
 // Copy a framebuffer area to the panel (x and width must be even)
 static void fbPush(const Rect_t &r)
 {
@@ -412,8 +511,77 @@ static void fbPush(const Rect_t &r)
     free(buf);
 }
 
-#define COVER_BAR_H 46          // height of the ▲ ■ ▼ button bar at the bottom of a cover tile
-#define GROUP_HEAD_H 40         // black header of group tiles
+#define GROUP_HEAD_H 40         // black header of group toggle tiles
+
+// Content hash of a framebuffer area (FNV-1a), used to push only the blocks that changed
+static uint32_t fbHash(const Rect_t &r)
+{
+    uint32_t h = 2166136261u;
+    for (int32_t y = r.y; y < r.y + r.height; y++) {
+        const uint8_t *p = fb + y * (EPD_WIDTH / 2) + r.x / 2;
+        for (int32_t i = 0; i < r.width / 2; i++) h = (h ^ p[i]) * 16777619u;
+    }
+    return h ? h : 1;           // 0 means "not drawn yet"
+}
+
+static int32_t centerX(const GFXfont *font, const String &s, int32_t x, int32_t w)
+{
+    return x + (w - textWidth(font, s)) / 2;
+}
+
+// Big field (scale 2) on screen 1: composed in fb and pushed, since direct drawing cannot scale
+static void drawFieldScaled(Field &f, bool clearFirst)
+{
+    f.dirty = false;
+    if (!fb) return;
+    fbFill(f.area.x, f.area.y, f.area.width, f.area.height, 15);
+    String t = fitText(f.font, f.text, f.area.width / f.scale);
+    int32_t x = f.center ? f.area.x + (f.area.width - textWidth(f.font, t) * f.scale) / 2 : f.area.x;
+    fbTextScaled(f.font, t, x, f.area.y + f.baseline, f.gray ? GRAY : 0, 15, f.scale);
+    if (clearFirst) epd_clear_area(f.area);
+    fbPush(f.area);
+}
+
+// Navigation icons along the right edge; the icon of the current screen is inverted (white on black)
+static void drawNavColumn()
+{
+    if (!fb || !touchOk) return;
+    fbFill(NAV_AREA.x, NAV_AREA.y, NAV_AREA.width, NAV_AREA.height, 15);
+    for (int k = 0; k < NAV_COUNT; k++) {
+        int32_t x = NAV_X, y = NAV_Y[k];
+        bool active = k == (int)screen;
+        uint8_t c = active ? 15 : 0, bg = active ? 0 : 15;
+        if (active) fbFill(x - 4, y - 4, NAV_SIZE + 8, NAV_SIZE + 8, 0);
+        if (k == 0) {                                       // home
+            epd_fill_triangle(x + 32, y + 4, x + 2, y + 32, x + 62, y + 32, c * 17, fb);
+            fbFill(x + 10, y + 30, 44, 30, c);
+            fbFill(x + 27, y + 42, 10, 18, bg);
+        } else if (k == 1) {                                // bulb
+            epd_fill_circle(x + 32, y + 24, 19, c * 17, fb);
+            fbFill(x + 22, y + 38, 20, 6, c);
+            fbFill(x + 23, y + 46, 18, 4, c);
+            fbFill(x + 23, y + 52, 18, 4, c);
+            fbFill(x + 27, y + 58, 10, 4, c);
+        } else if (k == 2) {                                // roller blind: box on top, slats, pull handle
+            fbFill(x + 4, y + 2, 56, 10, c);
+            fbFill(x + 8, y + 12, 3, 46, c);
+            fbFill(x + 53, y + 12, 3, 46, c);
+            for (int i = 0; i < 5; i++) fbFill(x + 13, y + 16 + i * 8, 38, 5, c);
+            fbFill(x + 30, y + 54, 4, 8, c);
+        } else {                                            // lightning bolt
+            epd_fill_triangle(x + 40, y + 2, x + 12, y + 36, x + 36, y + 36, c * 17, fb);
+            epd_fill_triangle(x + 28, y + 28, x + 52, y + 28, x + 22, y + 62, c * 17, fb);
+        }
+    }
+    fbPush(NAV_AREA);
+}
+
+// Navigation icon under the finger (whole quarter of the right column), -1 = none
+static int navAt(int16_t x, int16_t y)
+{
+    if (!touchOk || x < NAV_TOUCH_X) return -1;
+    return constrain((int)y * NAV_COUNT / EPD_HEIGHT, 0, NAV_COUNT - 1);
+}
 
 static String coverStateText(const TileState &t)
 {
@@ -424,23 +592,8 @@ static String coverStateText(const TileState &t)
     return "niedostępna";
 }
 
-static void drawCoverButtons(const Rect_t &r, bool group)
-{
-    int32_t y0 = r.y + r.height - COVER_BAR_H;
-    int32_t t = group ? 4 : 2;
-    fbFill(r.x, y0, r.width, 2, 0);                                  // separator above the bar
-    int32_t cw = r.width / 3;
-    fbFill(r.x + cw, y0, 2, COVER_BAR_H - t, 0);                     // dividers
-    fbFill(r.x + 2 * cw, y0, 2, COVER_BAR_H - t, 0);
-    int32_t cy = y0 + COVER_BAR_H / 2;
-    int32_t s = 12;                                                   // icon half-size
-    int32_t cx0 = r.x + cw / 2, cx1 = r.x + cw + cw / 2, cx2 = r.x + 2 * cw + cw / 2;
-    epd_fill_triangle(cx0, cy - s, cx0 - s, cy + s - 2, cx0 + s, cy + s - 2, 0, fb);      // ▲ open
-    fbFill(cx1 - s + 2, cy - s + 2, 2 * s - 4, 2 * s - 4, 0);                           // ■ stop
-    epd_fill_triangle(cx2, cy + s, cx2 - s, cy - s + 2, cx2 + s, cy - s + 2, 0, fb);      // ▼ close
-}
-
-static void drawTile(int i, bool clearFirst)
+// Screen 2 tile: name (2 lines), ON / OFF at the bottom; "on" = gray background + thick frame
+static void drawToggleTile(int i, bool clearFirst)
 {
     TileState &t = tiles[i];
     if (!fb) { t.dirty = false; return; }     // PSRAM framebuffer missing: don't retry (and power the panel) every tick
@@ -448,20 +601,17 @@ static void drawTile(int i, bool clearFirst)
     const TileCfg &c = TILE_CFG[i];
     const int32_t pad = 14, inner = r.width - 2 * pad;
 
-    bool on = c.kind == TILE_TOGGLE && t.state == "on";
-    bool known = c.kind == TILE_TOGGLE ? (on || t.state == "off") : t.state.length() > 0;
+    bool on = t.state == "on";
+    bool known = on || t.state == "off";
     bool gray = t.stale || !known;
     uint8_t bodyBg = on ? TILE_ON_FILL : 15;
 
-    fbFill(r.x, r.y, r.width, r.height, 15);
-    if (on) fbFill(r.x, r.y, r.width, r.height, TILE_ON_FILL);
+    fbFill(r.x, r.y, r.width, r.height, bodyBg);
 
     // Label: groups get a black header with white text, single devices plain text
     if (c.group) {
         fbFill(r.x, r.y, r.width, GROUP_HEAD_H, 0);
         fbText(&PlSans, fitText(&PlSans, c.label, inner), r.x + pad, r.y + 29, 15, 0);
-    } else if (c.kind == TILE_COVER) {
-        fbText(&PlSans, fitText(&PlSans, c.label, inner), r.x + pad, r.y + pad + PlSans.ascender, gray ? GRAY : 0, bodyBg);
     } else {
         String l1, l2;
         wrapTwoLines(&PlSans, c.label, inner, l1, l2);
@@ -470,32 +620,252 @@ static void drawTile(int i, bool clearFirst)
         fbText(&PlSans, l2, r.x + pad, y1 + PlSans.advance_y, gray ? GRAY : 0, bodyBg);
     }
 
-    if (c.kind == TILE_COVER) {
-        String st = t.note.length() ? t.note : coverStateText(t);
-        fbText(&PlSans, fitText(&PlSans, st, inner), r.x + pad, r.y + r.height - COVER_BAR_H - 12,
-               (gray && !t.note.length()) ? GRAY : 0, 15);
-        drawCoverButtons(r, c.group);
-    } else {
-        String st;
-        const GFXfont *f = &PlSans;
-        if (t.note.length()) st = t.note;
-        else if (on) { st = "ON"; f = &PlSansBold; }
-        else if (known) st = "OFF";
-        else st = "niedostępne";
-        fbText(f, fitText(f, st, inner), r.x + pad, r.y + r.height - 16, (gray && !t.note.length()) ? GRAY : 0, bodyBg);
-    }
+    String st;
+    const GFXfont *f = &PlSans;
+    if (t.note.length()) st = t.note;
+    else if (on) { st = "ON"; f = &PlSansBold; }
+    else if (known) st = "OFF";
+    else st = "niedostępne";
+    fbText(f, fitText(f, st, inner), r.x + pad, r.y + r.height - 16, (gray && !t.note.length()) ? GRAY : 0, bodyBg);
 
-    // Frame: groups thick (6 px), single devices thin (2 px); "on" toggles thick too
-    fbFrame(r, c.group ? 6 : (on ? 6 : 2));
+    // Frame: groups and "on" tiles thick (6 px), the rest thin (2 px)
+    fbFrame(r, (c.group || on) ? 6 : 2);
 
     if (clearFirst) epd_clear_area(r);
     fbPush(r);
     t.dirty = false;
 }
 
-static void markTilesDirty()
+// Screen 3 row: name and state on the left, buttons ▲ ■ ▼ on the right.
+// Groups have a light gray name area and a thick frame.
+static void drawCoverTile(int i, bool clearFirst)
 {
-    for (int i = 0; i < TILE_COUNT; i++) tiles[i].dirty = true;
+    TileState &t = covers[i];
+    if (!fb) { t.dirty = false; return; }
+    Rect_t r = coverRect(i);
+    const TileCfg &c = COVER_CFG[i];
+    const int32_t pad = 20, nameW = r.width - 3 * COVER_BTN_W;
+
+    bool gray = (t.stale || t.state.length() == 0) && t.note.length() == 0;
+    uint8_t bg = c.group ? GROUP_FILL : 15;
+    uint8_t fg = gray ? GRAY : 0;
+    int32_t cy = r.y + r.height / 2, base = cy + PlSans.ascender / 2 - 2;
+
+    fbFill(r.x, r.y, r.width, r.height, 15);
+    if (c.group) fbFill(r.x, r.y, nameW, r.height, bg);
+
+    String st = t.note.length() ? t.note : coverStateText(t);
+    int32_t stW = textWidth(&PlSans, st);
+    int32_t stX = r.x + nameW - pad - stW;
+    fbText(&PlSans, fitText(&PlSans, c.label, stX - r.x - 2 * pad), r.x + pad, base, fg, bg);
+    fbText(&PlSans, st, stX, base, fg, bg);
+
+    // Buttons: 0 = ▲ open, 1 = ■ stop, 2 = ▼ close
+    int32_t x0 = r.x + nameW, s = 24;
+    for (int b = 0; b < 3; b++) {
+        int32_t bx = x0 + b * COVER_BTN_W, cx = bx + COVER_BTN_W / 2;
+        fbFill(bx, r.y, 2, r.height, 0);                                   // divider
+        if (b == 0) epd_fill_triangle(cx, cy - s, cx - s, cy + s - 4, cx + s, cy + s - 4, 0, fb);
+        else if (b == 1) fbFill(cx - s + 4, cy - s + 4, 2 * s - 8, 2 * s - 8, 0);
+        else epd_fill_triangle(cx, cy + s, cx - s, cy - s + 4, cx + s, cy - s + 4, 0, fb);
+    }
+
+    fbFrame(r, c.group ? 6 : 2);
+
+    if (clearFirst) epd_clear_area(r);
+    fbPush(r);
+    t.dirty = false;
+}
+
+static void markAllDirty(TileState *st, int n)
+{
+    for (int i = 0; i < n; i++) st[i].dirty = true;
+}
+
+// ---------- Energy screen (screen 4) ----------
+static bool timeValid(struct tm &t);
+
+static String fmtNum(float v, int decimals)
+{
+    if (fabsf(v) < (decimals ? 0.05f : 0.5f)) v = 0;          // no "-0,0"
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+    String s = buf;
+    s.replace('.', ',');
+    return s;
+}
+
+static String fmtKwh(float kwh)
+{
+    if (isnan(kwh)) return "--";
+    return fmtNum(kwh, kwh < 100 ? 1 : 0) + " kWh";
+}
+
+static String fmtPower(float w)
+{
+    if (isnan(w)) return "–";
+    if (fabsf(w) < 1000) return fmtNum(w, 0) + " W";
+    return fmtNum(w / 1000.0f, 1) + " kW";
+}
+
+// PV today (Wh) at full hour h. The inverter is offline at night, so missing readings carry the last value.
+static float pvCumAt(int h)
+{
+    float c = 0;
+    for (int i = 0; i <= h && i < 24; i++)
+        if (en.hourFetched[i] && !isnan(en.pvAt[i]) && en.pvAt[i] > c) c = en.pvAt[i];
+    return c;
+}
+
+static float pvTodayWh(int curH)
+{
+    float c = pvCumAt(curH);
+    if (!isnan(en.pvDayMax) && en.pvDayMax > c) c = en.pvDayMax;
+    return c;
+}
+
+// Energy of hour h in kWh (the current hour counts up to now). False when the readings are not known.
+static bool hourEnergy(int h, int curH, float &imp, float &ex, float &pv)
+{
+    if (h > curH || !en.hourFetched[h]) return false;
+    float i1, e1, p1;
+    if (h < curH) {
+        if (!en.hourFetched[h + 1]) return false;
+        i1 = en.impAt[h + 1]; e1 = en.expAt[h + 1]; p1 = pvCumAt(h + 1);
+    } else {
+        if (!en.nowTs) return false;
+        i1 = en.impNow; e1 = en.expNow; p1 = pvTodayWh(curH);
+    }
+    if (isnan(en.impAt[h]) || isnan(en.expAt[h]) || isnan(i1) || isnan(e1)) return false;
+    imp = max(0.0f, i1 - en.impAt[h]);
+    ex = max(0.0f, e1 - en.expAt[h]);
+    pv = max(0.0f, (p1 - pvCumAt(h)) / 1000.0f);
+    return true;
+}
+
+struct EnergyToday {
+    bool ok;
+    float imp, ex, pv;      // grid import, grid export, PV production (kWh)
+    float pvHome, home;     // PV used at home, home consumption (kWh)
+};
+
+static EnergyToday energyToday(int curH)
+{
+    EnergyToday d = {false, 0, 0, 0, 0, 0};
+    if (curH < 0 || !en.hourFetched[0] || !en.nowTs) return d;
+    if (isnan(en.impAt[0]) || isnan(en.expAt[0]) || isnan(en.impNow) || isnan(en.expNow)) return d;
+    d.imp = max(0.0f, en.impNow - en.impAt[0]);
+    d.ex = max(0.0f, en.expNow - en.expAt[0]);
+    d.pv = pvTodayWh(curH) / 1000.0f;
+    d.pvHome = constrain(d.pv - d.ex, 0.0f, d.pv);
+    d.home = d.imp + d.pvHome;
+    d.ok = true;
+    return d;
+}
+
+static void drawEnergyToday(const EnergyToday &d, bool stale)
+{
+    const Rect_t &R = EN_TODAY;
+    static const char *LABEL[4] = {"Produkcja PV", "Zużycie domu", "Pobór z sieci", "Oddanie do sieci"};
+    float gw = en.gridW, pw = isnan(en.pvW) ? 0 : en.pvW;
+    float kwh[4] = {d.pv, d.home, d.imp, d.ex};
+    float now[4] = {en.pvW, isnan(gw) ? NAN : max(0.0f, gw + pw), isnan(gw) ? NAN : max(0.0f, gw), isnan(gw) ? NAN : max(0.0f, -gw)};
+    uint8_t fg = stale ? GRAY : 0;
+
+    fbFill(R.x, R.y, R.width, R.height, 15);
+    for (int k = 0; k < 4; k++) {
+        Rect_t b = {R.x + (k % 2) * (EN_BOX_W + EN_BOX_GAP), R.y + (k / 2) * (EN_BOX_H + 12), EN_BOX_W, EN_BOX_H};
+        fbFrame(b, 2);
+        fbText(&PlSans, LABEL[k], b.x + 16, b.y + 34, fg, 15);
+        String nowS = String("teraz ") + fmtPower(now[k]);
+        fbText(&PlSans, nowS, b.x + b.width - 16 - textWidth(&PlSans, nowS), b.y + 34, fg, 15);
+        fbTextScaled(&PlSansBold, d.ok ? fmtKwh(kwh[k]) : String("--"), b.x + 16, b.y + 104, fg, 15, 2);
+    }
+}
+
+static void drawEnergyChart(int curH, bool stale)
+{
+    const Rect_t &R = EN_CHART;
+    fbFill(R.x, R.y, R.width, R.height, 15);
+
+    float cons[24], pv[24];
+    bool ok[24];
+    float maxV = 0;
+    for (int h = 0; h < 24; h++) {
+        float imp, ex, p;
+        ok[h] = hourEnergy(h, curH, imp, ex, p);
+        if (!ok[h]) continue;
+        pv[h] = p;
+        cons[h] = max(0.0f, imp + p - ex);
+        maxV = max(maxV, max(cons[h], pv[h]));
+    }
+    float scale = max(maxV, 0.5f);
+
+    // Title + legend
+    String title;
+    if (stale && en.nowTs) {
+        struct tm ts;
+        localtime_r(&en.nowTs, &ts);
+        char buf[48];
+        snprintf(buf, sizeof(buf), "Dane nieaktualne (%02d:%02d)", ts.tm_hour, ts.tm_min);
+        title = buf;
+    } else {
+        title = String("Co godzinę, do ") + fmtKwh(scale);
+    }
+    fbText(&PlSans, title, R.x, R.y + 26, stale ? GRAY : 0, 15);
+    int32_t lx = R.x + R.width;
+    String l2 = "PV", l1 = "zużycie";
+    lx -= textWidth(&PlSans, l2);
+    fbText(&PlSans, l2, lx, R.y + 26, 0, 15);
+    lx -= 30;
+    fbFill(lx, R.y + 4, 22, 22, EN_PV_BAR);
+    lx -= 28 + textWidth(&PlSans, l1);
+    fbText(&PlSans, l1, lx, R.y + 26, 0, 15);
+    lx -= 30;
+    fbFill(lx, R.y + 4, 22, 22, EN_CONS_BAR);
+
+    // Light grid lines at 1/4, 1/2, 3/4 of the scale
+    const int32_t ph = EN_PLOT_BOTTOM - EN_PLOT_TOP, pw = 24 * EN_SLOT_W;
+    for (int q = 1; q < 4; q++) fbFill(EN_CHART_X0, EN_PLOT_BOTTOM - ph * q / 4, pw, 1, 11);
+
+    // Bars: consumption (black) and PV (gray) side by side in each hour slot
+    for (int h = 0; h < 24; h++) {
+        if (!ok[h]) continue;
+        int32_t x = EN_CHART_X0 + h * EN_SLOT_W;
+        int32_t hc = (int32_t)(ph * cons[h] / scale + 0.5f), hp = (int32_t)(ph * pv[h] / scale + 0.5f);
+        if (cons[h] >= 0.01f && hc < 2) hc = 2;
+        if (pv[h] >= 0.01f && hp < 2) hp = 2;
+        fbFill(x + 2, EN_PLOT_BOTTOM - hc, 14, hc, EN_CONS_BAR);
+        fbFill(x + 18, EN_PLOT_BOTTOM - hp, 14, hp, EN_PV_BAR);
+    }
+    fbFill(EN_CHART_X0, EN_PLOT_BOTTOM, pw, 2, 0);
+    for (int h = 0; h < 24; h += 3) {
+        String s = String(h);
+        fbText(&PlSans, s, centerX(&PlSans, s, EN_CHART_X0 + h * EN_SLOT_W, EN_SLOT_W), R.y + R.height - 8, 0, 15);
+    }
+}
+
+// Compose screen 4 and push the blocks whose content changed (all of them when `full`)
+static void drawEnergy(bool full)
+{
+    en.dirty = false;
+    if (!fb) return;
+    struct tm t;
+    int curH = (timeValid(t) && en.yday == t.tm_yday) ? t.tm_hour : -1;
+    EnergyToday d = energyToday(curH);
+    bool stale = en.nowStale || !d.ok;
+
+    drawEnergyToday(d, stale);
+    drawEnergyChart(curH, stale);
+
+    const Rect_t *blocks[2] = {&EN_TODAY, &EN_CHART};
+    for (int b = 0; b < 2; b++) {
+        uint32_t h = fbHash(*blocks[b]);
+        if (!full && h == energyHash[b]) continue;
+        if (!full) epd_clear_area(*blocks[b]);
+        fbPush(*blocks[b]);
+        energyHash[b] = h;
+    }
 }
 
 // ---------- Battery ----------
@@ -538,47 +908,48 @@ static void updateBattery()
     // redraw only on a real change (avoids e-paper flicker on +-1% noise)
     if (battPct < 0 || abs(pct - battPct) >= 2 || (pct <= BATT_LOW_PCT) != (battPct <= BATT_LOW_PCT)) {
         battPct = pct;
-        battDirty = true;
+        fields[F_STATUS].dirty = true;           // the battery is drawn in the status line
     }
     Serial.printf("[Batt] %.2f V (avg %.2f V) -> %d%%\n", v, battVolt, pct);
 }
 
-static void drawBattery(bool clearFirst)
+// Battery symbol + percent, left edge at x, text on `baseline` (direct drawing, screen 1 status line)
+static void drawBatteryAt(int32_t x, int32_t baseline)
 {
-    if (clearFirst) epd_clear_area(BATT_AREA);
-    battDirty = false;
     if (battPct < 0) return;
-
     bool low = battPct <= BATT_LOW_PCT;
-    // symbol: outline + tip + fill proportional to the charge
-    Rect_t body = {BATT_ICON_X, BATT_ICON_Y, BATT_ICON_W, BATT_ICON_H};
+    x &= ~1;                                                      // even x (2 px per byte)
+    int32_t y = baseline - BATT_ICON_H + 2;
+    Rect_t body = {x, y, BATT_ICON_W, BATT_ICON_H};
     frameRect(body, 2);
-    fillRect(BATT_ICON_X + BATT_ICON_W, BATT_ICON_Y + 7, 4, BATT_ICON_H - 14, 0);
+    fillRect(x + BATT_ICON_W, y + 6, 4, BATT_ICON_H - 12, 0);   // tip
     int32_t innerW = BATT_ICON_W - 8;
-    int32_t fillW = (innerW * battPct / 100) & ~1;               // even width (2 px per byte)
+    int32_t fillW = (innerW * battPct / 100) & ~1;
     if (battPct > 0 && fillW < 2) fillW = 2;
-    if (fillW > 0) fillRect(BATT_ICON_X + 4, BATT_ICON_Y + 4, fillW, BATT_ICON_H - 8, low ? 0 : 4);
+    if (fillW > 0) fillRect(x + 4, y + 4, fillW, BATT_ICON_H - 8, low ? 0 : 4);
 
-    String t = String(battPct) + "%";
     const GFXfont *f = low ? &PlSansBold : &PlSans;
-    drawText(f, t, BATT_ICON_X - 10 - textWidth(f, t), BATT_ICON_Y + 20, false);
+    drawText(f, String(battPct) + "%", x + BATT_ICON_W + 12, baseline, false);
 }
 
 // Draw only what changed on the current screen (partial refresh)
 static void drawDirty()
 {
     bool any = false;
-    if (screen == SCREEN_INFO) for (int i = 0; i < F_COUNT; i++) any |= fields[i].dirty;
-    else for (int i = 0; i < TILE_COUNT; i++) any |= tiles[i].dirty;
-    any |= battDirty;
+    switch (screen) {
+        case SCREEN_INFO:   for (int i = 0; i < F_COUNT; i++) any |= fields[i].dirty; break;
+        case SCREEN_TILES:  for (int i = 0; i < TILE_COUNT; i++) any |= tiles[i].dirty; break;
+        case SCREEN_COVERS: for (int i = 0; i < COVER_COUNT; i++) any |= covers[i].dirty; break;
+        case SCREEN_ENERGY: any |= en.dirty; break;
+    }
     if (!any) return;
 
     epd_poweron();
-    if (battDirty) drawBattery(true);
-    if (screen == SCREEN_INFO) {
-        for (int i = 0; i < F_COUNT; i++) if (fields[i].dirty) drawField(fields[i]);
-    } else {
-        for (int i = 0; i < TILE_COUNT; i++) if (tiles[i].dirty) drawTile(i, true);
+    switch (screen) {
+        case SCREEN_INFO:   for (int i = 0; i < F_COUNT; i++) if (fields[i].dirty) drawField(fields[i]); break;
+        case SCREEN_TILES:  for (int i = 0; i < TILE_COUNT; i++) if (tiles[i].dirty) drawToggleTile(i, true); break;
+        case SCREEN_COVERS: for (int i = 0; i < COVER_COUNT; i++) if (covers[i].dirty) drawCoverTile(i, true); break;
+        case SCREEN_ENERGY: if (en.dirty) drawEnergy(false); break;
     }
     epd_poweroff();
 }
@@ -591,13 +962,14 @@ static void drawFull()
     if (screen == SCREEN_INFO) {
         fillRect(SEP_X, SEP_Y, SEP_W, SEP_H, 0);
         for (int i = 0; i < F_COUNT; i++) drawField(fields[i], false);   // screen already cleared
+    } else if (screen == SCREEN_TILES) {
+        for (int i = 0; i < TILE_COUNT; i++) drawToggleTile(i, false);
+    } else if (screen == SCREEN_COVERS) {
+        for (int i = 0; i < COVER_COUNT; i++) drawCoverTile(i, false);
     } else {
-        drawText(&PlSansBold, "Sterowanie", 24, 20 + PlSansBold.ascender, false);
-        fillRect(24, 78, 840, 2, 0);
-        for (int i = 0; i < TILE_COUNT; i++) drawTile(i, false);
+        drawEnergy(true);
     }
-    drawNavIcon();
-    drawBattery(false);
+    drawNavColumn();
     epd_poweroff();
 }
 
@@ -778,10 +1150,9 @@ static bool fetchState(const char *entity, String &out, String &err, bool &connE
     return true;
 }
 
-// ---------- Tiles (screen 2) ----------
-static void setTileState(int i, const String &state, bool stale, int position = -2)
+// ---------- Tiles (screens 2 and 3) ----------
+static void setTileState(TileState &t, const String &state, bool stale, int position = -2)
 {
-    TileState &t = tiles[i];
     if (position == -2) position = t.position;                // -2 = keep
     if (t.state != state || t.stale != stale || t.position != position || t.note.length()) {
         t.state = state;
@@ -792,22 +1163,33 @@ static void setTileState(int i, const String &state, bool stale, int position = 
     }
 }
 
+// Read the states of the tiles shown on the current screen (2 = toggles, 3 = covers with position)
 static void pollTiles()
 {
     lastTilePoll = millis();
     tilePollDelay = TILE_POLL_MS;
+    bool isCover = screen == SCREEN_COVERS;
+    const TileCfg *cfg = isCover ? COVER_CFG : TILE_CFG;
+    TileState *st = isCover ? covers : tiles;
+    int n = isCover ? COVER_COUNT : TILE_COUNT;
     bool connErr = false;
-    for (int i = 0; i < TILE_COUNT; i++) {
+    for (int i = 0; i < n; i++) {
         String v, err;
         int pos = -1;
-        bool isCover = TILE_CFG[i].kind == TILE_COVER;
-        if (!connErr && fetchState(TILE_CFG[i].entity, v, err, connErr, isCover ? &pos : nullptr)) {
-            if (v != tiles[i].state) Serial.printf("[Tile %d] %s = %s\n", i, TILE_CFG[i].entity, v.c_str());
-            setTileState(i, v, false, isCover ? pos : -1);
+        if (!connErr && fetchState(cfg[i].entity, v, err, connErr, isCover ? &pos : nullptr)) {
+            if (v != st[i].state) Serial.printf("[Tile] %s = %s\n", cfg[i].entity, v.c_str());
+            setTileState(st[i], v, false, isCover ? pos : -1);
         } else {
-            setTileState(i, tiles[i].state, true);   // keep last known state, grayed
+            setTileState(st[i], st[i].state, true);   // keep last known state, grayed
         }
     }
+}
+
+static void markTilesStale()
+{
+    TileState *st = screen == SCREEN_COVERS ? covers : tiles;
+    int n = screen == SCREEN_COVERS ? COVER_COUNT : TILE_COUNT;
+    for (int i = 0; i < n; i++) setTileState(st[i], st[i].state, true);
 }
 
 static void toggleTile(int i)
@@ -849,8 +1231,8 @@ static void coverAction(int i, int button)
 {
     static const char *SERVICE[3] = {"open_cover", "stop_cover", "close_cover"};
     static const char *NOTE[3] = {"otwieranie...", "stop", "zamykanie..."};
-    TileState &t = tiles[i];
-    Serial.printf("[Tile %d] cover.%s %s\n", i, SERVICE[button], TILE_CFG[i].entity);
+    TileState &t = covers[i];
+    Serial.printf("[Cover %d] cover.%s %s\n", i, SERVICE[button], COVER_CFG[i].entity);
     lastTilePoll = millis();
     if (WiFi.status() != WL_CONNECTED) {
         t.note = "brak WiFi";
@@ -860,9 +1242,9 @@ static void coverAction(int i, int button)
     }
     String payload, err;
     bool connErr;
-    String body = String("{\"entity_id\":\"") + TILE_CFG[i].entity + "\"}";
+    String body = String("{\"entity_id\":\"") + COVER_CFG[i].entity + "\"}";
     if (!haRequest("POST", String("/api/services/cover/") + SERVICE[button], body, payload, err, connErr)) {
-        Serial.printf("[Tile %d] cover action failed: %s\n", i, err.c_str());
+        Serial.printf("[Cover %d] action failed: %s\n", i, err.c_str());
         t.note = "błąd";
     } else {
         t.note = NOTE[button];
@@ -896,6 +1278,157 @@ static int tileAt(int16_t x, int16_t y)
     return -1;
 }
 
+static int coverAt(int16_t x, int16_t y)
+{
+    for (int i = 0; i < COVER_COUNT; i++) {
+        Rect_t r = coverRect(i);
+        if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) return i;
+    }
+    return -1;
+}
+
+// ---------- Energy data (screen 4) ----------
+// "123.45" -> 123.45; "", "unavailable", "unknown" -> NAN
+static float parseNum(const char *s)
+{
+    if (!s || !*s) return NAN;
+    char *end;
+    float v = strtof(s, &end);
+    return (end == s) ? NAN : v;
+}
+
+static void resetEnergyDay(int yday)
+{
+    en.yday = yday;
+    for (int h = 0; h < 24; h++) {
+        en.hourFetched[h] = false;
+        en.impAt[h] = en.expAt[h] = en.pvAt[h] = NAN;
+    }
+    en.pvDayMax = NAN;
+    en.dirty = true;
+    boundaryRetryMs = 0;
+}
+
+// UTC timestamp for the history API, '+' already URL-encoded: 2026-11-28T10:00:00%2B00:00
+static String isoUtc(time_t ts)
+{
+    struct tm g;
+    gmtime_r(&ts, &g);
+    char buf[40];
+    strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S%%2B00:00", &g);
+    return buf;
+}
+
+// Meter readings at full hour h of today, from the HA history (state at that moment)
+static bool fetchHourReadings(const struct tm &today, int h)
+{
+    struct tm b = today;
+    b.tm_hour = h;
+    b.tm_min = 0;
+    b.tm_sec = 0;
+    b.tm_isdst = -1;
+    time_t ts = mktime(&b);
+
+    String path = String("/api/history/period/") + isoUtc(ts) + "?filter_entity_id=" + ENTITY_GRID_IMPORT + "," +
+                  ENTITY_GRID_EXPORT + "," + ENTITY_PV_DAY + "&end_time=" + isoUtc(ts + 1) + "&minimal_response&no_attributes";
+    String payload, err;
+    bool connErr;
+    if (!haRequest("GET", path, "", payload, err, connErr)) {
+        Serial.printf("[Energy] history %02d:00 failed: %s\n", h, err.c_str());
+        return false;
+    }
+
+    JsonDocument filter;
+    filter[0][0]["entity_id"] = true;
+    filter[0][0]["state"] = true;
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, DeserializationOption::Filter(filter))) {
+        Serial.printf("[Energy] history %02d:00: bad JSON\n", h);
+        return false;
+    }
+
+    float imp = NAN, ex = NAN, pv = NAN;
+    for (JsonArray list : doc.as<JsonArray>()) {
+        const char *id = list[0]["entity_id"];
+        float v = parseNum(list[0]["state"].as<const char *>());
+        if (!id) continue;
+        if (strcmp(id, ENTITY_GRID_IMPORT) == 0) imp = v;
+        else if (strcmp(id, ENTITY_GRID_EXPORT) == 0) ex = v;
+        else if (strcmp(id, ENTITY_PV_DAY) == 0) pv = v;
+    }
+    en.impAt[h] = imp;
+    en.expAt[h] = ex;
+    en.pvAt[h] = pv;
+    en.hourFetched[h] = true;
+    en.dirty = true;
+    Serial.printf("[Energy] %02d:00 import %.2f export %.2f pv %.0f Wh\n", h, imp, ex, pv);
+    return true;
+}
+
+// Background task (all screens): fetch missing hourly readings of today, one request per call
+static void energyBackground()
+{
+    struct tm t;
+    if (!timeValid(t) || WiFi.status() != WL_CONNECTED || failSinceMs) return;
+    if (en.yday != t.tm_yday) resetEnergyDay(t.tm_yday);
+    if (millis() - lastBoundaryTry < boundaryRetryMs) return;
+    for (int h = 0; h <= t.tm_hour; h++) {
+        if (en.hourFetched[h]) continue;
+        lastBoundaryTry = millis();
+        boundaryRetryMs = fetchHourReadings(t, h) ? 500 : 60UL * 1000UL;
+        return;
+    }
+}
+
+// Current meter readings and power (only while screen 4 is shown)
+static void fetchEnergyNow()
+{
+    lastEnergyPoll = millis();
+    energyPollDelay = ENERGY_POLL_MS;
+    const char *ids[5] = {ENTITY_GRID_IMPORT, ENTITY_GRID_EXPORT, ENTITY_PV_DAY, ENTITY_PV_POWER, ENTITY_GRID_POWER};
+    float v[5];
+    bool connErr = false;
+    int ok = 0;
+    String s, err;
+    for (int i = 0; i < 5; i++) {
+        v[i] = NAN;
+        if (!connErr && fetchState(ids[i], s, err, connErr)) { v[i] = parseNum(s.c_str()); ok++; }
+    }
+    if (ok < 5) {
+        Serial.printf("[Energy] read failed (%d/5): %s\n", ok, err.c_str());
+        if (!en.nowStale) { en.nowStale = true; en.dirty = true; }
+        return;
+    }
+    en.impNow = v[0];
+    en.expNow = v[1];
+    en.pvDayNow = v[2];
+    en.pvW = v[3];
+    en.gridW = v[4];
+    struct tm t;
+    if (timeValid(t) && en.yday == t.tm_yday && !isnan(en.pvDayNow) && (isnan(en.pvDayMax) || en.pvDayNow > en.pvDayMax))
+        en.pvDayMax = en.pvDayNow;
+    en.nowTs = time(nullptr);
+    en.nowStale = false;
+    en.dirty = true;
+    Serial.printf("[Energy] now: import %.2f export %.2f pv %.0f Wh, pv %.0f W, grid %.0f W\n",
+                  en.impNow, en.expNow, en.pvDayNow, en.pvW, en.gridW);
+}
+
+// Switch screens; reads fresh data for screens 2-4 before they are drawn (caller does drawFull)
+static void enterScreen(Screen s)
+{
+    screen = s;
+    Serial.printf("[Screen] %s\n", SCREEN_NAME[s]);
+    bool online = WiFi.status() == WL_CONNECTED;
+    if (s == SCREEN_TILES || s == SCREEN_COVERS) {
+        if (online) pollTiles();
+        else { lastTilePoll = millis(); tilePollDelay = TILE_POLL_MS; markTilesStale(); }
+    } else if (s == SCREEN_ENERGY) {
+        if (online) fetchEnergyNow();
+        else { lastEnergyPoll = millis(); energyPollDelay = ENERGY_POLL_MS; en.nowStale = true; }
+    }
+}
+
 // ---------- Touch (GT911) ----------
 static bool initTouch()
 {
@@ -925,11 +1458,6 @@ static bool initTouch()
     touch.setMirrorXY(false, true);
     Serial.printf("Touch: GT911 at 0x%02X\n", addr);
     return true;
-}
-
-static bool inRect(int16_t x, int16_t y, const Rect_t &r, int margin)
-{
-    return x >= r.x - margin && x < r.x + r.width + margin && y >= r.y - margin && y < r.y + r.height + margin;
 }
 
 // Returns true when a new tap (finger down) was detected; x/y are screen coordinates
@@ -963,12 +1491,11 @@ static bool fetchHaData()
     struct tm t;
     bool haveTime = timeValid(t);
 
-    // Clock fallback until NTP is synchronised. Format: "13:51  Niedziela, 15 listopada"
+    // Day / date fallback until NTP is synchronised. Format: "13:51  Niedziela, 15 listopada"
     if (!haveTime && !connErr && fetchState(ENTITY_CLOCK, v, err, connErr)) {
         int sp = v.indexOf("  ");
         int comma = v.indexOf(',');
         if (sp > 0) {
-            setField(F_CLOCK, v.substring(0, sp));
             if (comma > sp) {
                 setField(F_DAY, v.substring(sp + 2, comma));
                 String d = v.substring(comma + 1);
@@ -1059,8 +1586,6 @@ static void updateStatusAndStaleness()
 static void updateClockFields(const struct tm &t)
 {
     char buf[48];
-    snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
-    setField(F_CLOCK, buf);
     setField(F_DAY, DNI[t.tm_wday]);
     snprintf(buf, sizeof(buf), "%d %s %d", t.tm_mday, MIES[t.tm_mon], t.tm_year + 1900);
     setField(F_DATE, buf);
@@ -1108,7 +1633,11 @@ void setup()
 
     fb = (uint8_t *)ps_malloc(EPD_WIDTH * EPD_HEIGHT / 2);
     if (fb) memset(fb, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
+    fbScratch = (uint8_t *)ps_malloc(EPD_WIDTH * EPD_HEIGHT / 2);
     for (int i = 0; i < TILE_MAX; i++) tiles[i].position = -1;
+    for (int i = 0; i < COVER_MAX; i++) covers[i].position = -1;
+    resetEnergyDay(-1);
+    en.impNow = en.expNow = en.pvDayNow = en.pvW = en.gridW = NAN;
 
     if (!secretsFilled()) {
         setField(F_STATUS, "Uzupełnij secrets.h (WiFi i token HA) i wgraj ponownie");
@@ -1165,46 +1694,64 @@ void loop()
     if (pollTouch(tx, ty)) {
         Serial.printf("[Touch] %d,%d\n", tx, ty);
         lastInteractionMs = now;
-        if (inRect(tx, ty, NAV_ICON, TOUCH_MARGIN)) {
-            screen = (screen == SCREEN_INFO) ? SCREEN_TILES : SCREEN_INFO;
-            Serial.printf("[Screen] %s\n", screen == SCREEN_INFO ? "info" : "tiles");
-            if (screen == SCREEN_TILES) {
-                if (WiFi.status() == WL_CONNECTED) pollTiles();   // fresh states before drawing
-                markTilesDirty();
-            }
+        int nav = navAt(tx, ty);
+        if (nav >= 0) {
+            enterScreen((Screen)nav);        // also the current screen: fresh data + full redraw
+            if (nav == SCREEN_INFO) nextFetchDelay = 0;
             full = true;
         } else if (screen == SCREEN_INFO) {
             nextFetchDelay = 0;              // fetch HA data in this loop pass
             full = true;                     // and redraw the whole screen (clears ghosting)
-        } else {
+        } else if (screen == SCREEN_TILES) {
             int i = tileAt(tx, ty);
-            if (i >= 0 && TILE_CFG[i].kind == TILE_COVER) {
-                Rect_t r = tileRect(i);
-                if (ty >= r.y + r.height - COVER_BAR_H - 8) {          // button bar (+ small margin)
-                    int b = (tx - r.x) * 3 / r.width;
-                    coverAction(i, b < 0 ? 0 : (b > 2 ? 2 : b));
-                }
-            } else if (i >= 0) toggleTile(i);
+            if (i >= 0) toggleTile(i);
             else tilePollDelay = 0;          // tap outside tiles: refresh states
+        } else if (screen == SCREEN_COVERS) {
+            int i = coverAt(tx, ty);
+            if (i >= 0) {
+                Rect_t r = coverRect(i);
+                int32_t x0 = r.x + r.width - 3 * COVER_BTN_W;
+                if (tx >= x0) coverAction(i, min(2, (int)((tx - x0) / COVER_BTN_W)));   // name area: no action
+            } else {
+                tilePollDelay = 0;
+            }
+        } else {
+            energyPollDelay = 0;             // energy screen: tap refreshes the values
         }
     }
 
+    // Touch actions may have just polled HA (lastTilePoll / lastEnergyPoll = millis()); an older `now`
+    // would make the unsigned differences below wrap around and poll again at once
+    now = millis();
+
     // Back to the info screen after a while without touch
-    if (screen == SCREEN_TILES && now - lastInteractionMs >= SCREEN2_TIMEOUT_MS) {
+    unsigned long timeout = (screen == SCREEN_ENERGY) ? ENERGY_TIMEOUT_MS : SCREEN_TIMEOUT_MS;
+    if (screen != SCREEN_INFO && now - lastInteractionMs >= timeout) {
         screen = SCREEN_INFO;
         Serial.println("[Screen] timeout -> info");
         full = true;
     }
 
-    // Tile states - only while screen 2 is shown; skipped while HA is down
-    if (screen == SCREEN_TILES && now - lastTilePoll >= tilePollDelay) {
+    // Tile states - only while screen 2 or 3 is shown; skipped while HA is down
+    if ((screen == SCREEN_TILES || screen == SCREEN_COVERS) && now - lastTilePoll >= tilePollDelay) {
         if (WiFi.status() == WL_CONNECTED && !failSinceMs) pollTiles();
         else {
             lastTilePoll = now;
             tilePollDelay = TILE_POLL_MS;
-            for (int i = 0; i < TILE_COUNT; i++) setTileState(i, tiles[i].state, true);
+            markTilesStale();
         }
     }
+
+    // Energy: current values only on screen 4, hourly readings in the background
+    if (screen == SCREEN_ENERGY && now - lastEnergyPoll >= energyPollDelay) {
+        if (WiFi.status() == WL_CONNECTED && !failSinceMs) fetchEnergyNow();
+        else {
+            lastEnergyPoll = now;
+            energyPollDelay = ENERGY_POLL_MS;
+            if (!en.nowStale) { en.nowStale = true; en.dirty = true; }
+        }
+    }
+    energyBackground();
 
     // Battery
     if (now - lastBattRead >= BATT_READ_MS) {
