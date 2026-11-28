@@ -67,7 +67,7 @@ Zakresy znaków: ASCII, Latin-1, Latin Extended-A (ą ę ł ś ć ń ź ż), cud
 
 | Sytuacja | Zachowanie |
 |---|---|
-| Zrywa się WiFi | Ponowne łączenie co 30 s, bez blokowania zegara. Na ekranie zostają ostatnie dane, status pokazuje „Brak WiFi od X min · dane HH:MM”. Po **30 min** bez WiFi płytka sama się restartuje. |
+| Zrywa się WiFi | Nieudana próba połączenia trwa maks. 15 s, kolejna po 30 s (na baterii przy następnym pobraniu danych). Na ekranie zostają ostatnie dane, status pokazuje „Brak WiFi od X min · dane HH:MM”. Po **30 min** bez WiFi płytka sama się restartuje. |
 | HA nie odpowiada | Po pierwszym nieudanym zapytaniu pozostałe są pomijane. Kolejne próby po 1, 2, potem co 5 min. Status pokazuje „Błąd HA: brak połączenia z HA od X min · dane z HH:MM”. Przy następnej próbie adres `.local` jest szukany od nowa przez mDNS. |
 | Zły lub wygasły token | Status pokazuje „HA: HTTP 401 od X min”. Reszta zapytań w tej rundzie jest pomijana. |
 | Dane nieaktualne | Dane starsze niż **1 h** albo z poprzedniego dnia są rysowane na szaro, a nagłówek zmienia się na „Najbliższe wydarzenia (nieaktualne)”. |
@@ -88,10 +88,20 @@ Parametry (`STALE_AFTER_S`, `WIFI_RESTART_AFTER_MS`, `RETRY_INTERVALS_MS`, `WDT_
 ### Bateria
 
 - Napięcie jest mierzone co minutę na GPIO14 (dzielnik 1:2, na czas pomiaru włączane jest zasilanie ekranu POWER_EN) i uśredniane. Procent wynika z krzywej rozładowania ogniwa Li-ion: 4,20 V = 100%, 3,70 V ≈ 28%, 3,30 V = 0%.
-- **Na ekranie:** ikona baterii i procent w linii statusu ekranu głównego, zaraz za „WiFi … dBm”. Wskaźnik odświeża się dopiero przy zmianie o co najmniej 2%, żeby e-papier nie migał.
+- **Na ekranie:** ikona baterii i procent w linii statusu ekranu głównego, zaraz za „sygnał WiFi …”. Wskaźnik odświeża się dopiero przy zmianie o co najmniej 2%, żeby e-papier nie migał.
 - **Słaba bateria (≤15%, `BATT_LOW_PCT`):** procent jest pogrubiony, a linia statusu zaczyna się od „Słaba bateria!”.
-- **Home Assistant:** co 5 min urządzenie wysyła encję `sensor.ha_display_battery` (procent, `device_class: battery`, atrybut `voltage`). Encja istnieje, dopóki wyświetlacz ją wysyła. Po restarcie HA pojawi się ponownie po najbliższym raporcie.
+- **Home Assistant:** co 5 min, razem z pobraniem danych, urządzenie wysyła encję `sensor.ha_display_battery` (procent, `device_class: battery`, atrybut `voltage`) ze statystyką od poprzedniego raportu: `sleep_pct` (procent czasu w uśpieniu), `wifi_on_pct` (procent czasu z włączonym WiFi), `touch_wakes` (wybudzenia dotykiem) i `power_save`. Encja istnieje, dopóki wyświetlacz ją wysyła. Po restarcie HA pojawi się ponownie po najbliższym raporcie.
 - Przy zasilaniu z USB odczyt pokazuje napięcie ładowania, czyli zwykle 95–100%.
+
+### Oszczędzanie energii
+
+Na baterii wyświetlacz przez większość czasu śpi, a funkcje zostają te same:
+- **Procesor 80 MHz** (`CPU_MHZ`) zamiast 240 MHz.
+- **WiFi tylko wtedy, gdy jest potrzebne:** na pobranie danych co 5 min (raport baterii idzie przy okazji), na ekranach Sterowanie, Rolety i Energia oraz przez 30 s po dotknięciu ekranu (`ONLINE_AFTER_TOUCH_MS`). Połączenie trwa ok. 1 s, bo urządzenie pamięta kanał i BSSID routera.
+- **Lekkie uśpienie na ekranie Info,** gdy WiFi jest wyłączone: do następnej minuty, pobrania danych albo dotyku. Dotyk budzi płytkę przez pin przerwania GT911 (GPIO47). Pamięć, obraz i czas zostają zachowane.
+- **Stuknięcie w roletę lub światło** czeka do 6 s na połączenie (`ACTION_WAIT_ONLINE_MS`), więc zwykle zadziała ok. 1 s później niż przy stałym WiFi.
+- **Linia statusu** pokazuje sygnał WiFi słownie („dobry / średni / słaby”) zamiast dBm, więc nie odświeża się co minutę.
+- **Z podłączonym komputerem** (dane po USB, nie sama ładowarka) oszczędzanie jest wyłączone, żeby działał log i zrzuty ekranu. Polecenie `ps 1` na porcie szeregowym wymusza oszczędzanie, `ps 0` je wyłącza, `ps auto` przywraca tryb automatyczny. Gdy płytka śpi, port USB nie odpowiada: wtedy pomaga stuknięcie w ekran albo przycisk RESET.
 
 ### Cztery ekrany i sterowanie (dotyk)
 
@@ -152,4 +162,4 @@ Jeśli kontroler dotyku nie zostanie wykryty, ikony się nie rysują i dostępny
 
 - [x] **Kafelki rolet** (▲ ■ ▼, wyróżnione grupy), grupy dół / góra / wszystkie jako pomocnicy w HA, osobny ekran z dużymi przyciskami.
 - [x] **Ekran energii:** bilans dnia (produkcja PV, zużycie, pobór i oddanie) i wykres godzinowy.
-- [ ] **Tryb uśpienia** (deep sleep, budzenie dotykiem lub co kilka minut) dla dłuższej pracy na baterii.
+- [x] **Oszczędzanie energii:** 80 MHz, WiFi na żądanie, lekkie uśpienie z budzeniem dotykiem. Do sprawdzenia: czas pracy na baterii (atrybuty `sleep_pct` / `wifi_on_pct` w HA).

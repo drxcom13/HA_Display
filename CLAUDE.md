@@ -42,7 +42,8 @@ pio device monitor               # log, 115200, z esp32_exception_decoder
 - **Czas z NTP** (`TZ_INFO` Europe/Warsaw); ekran 1 pokazuje tylko dzień i datę (bez zegara). `sensor.desk_clock_line` służy tylko jako zapas dnia i daty, zanim czas zsynchronizuje się z NTP.
 - **Bateria**: GPIO14 (`BATT_PIN`), dzielnik 1:2. Na czas pomiaru musi być włączone `epd_poweron()` (POWER_EN). Wynik jest uśredniany, a raport idzie do HA jako `sensor.ha_display_battery` (POST `/api/states/...`).
 - **Zrzut ekranu (dev)**: polecenie `shot N` na porcie szeregowym → `enterScreen`, `drawFull`, `sendScreenshot()` (linia `SHOT 960 540` + surowy framebuffer). Działa, bo `fb` zawsze odzwierciedla panel – nie rysuj niczego na panel z pominięciem `fb`.
-- **Odporność**: nieblokujące łączenie z WiFi (`superviseWiFi`), restart po 30 min bez WiFi, task watchdog `WDT_TIMEOUT_S`.
+- **Oszczędzanie energii** (`powerSave` = brak komputera na USB, `Serial.isPlugged()`; wymuszenie `ps 1/0/auto`): CPU `CPU_MHZ` (80). WiFi na żądanie: `superviseWiFi(wanted)` włącza je (`wifiStart`, z zapamiętanym kanałem/BSSID) dla pobrania danych, ekranów 2–4 i `ONLINE_AFTER_TOUCH_MS` po dotyku, a potem wyłącza (`wifiStop`). Akcje kafelków czekają na sieć (`waitOnline`). `maybeLightSleep()` usypia płytkę na ekranie 1 przy wyłączonym WiFi, z budzeniem timerem (minuta, pobranie, bateria) i poziomem INT GT911. Poziom spoczynkowy INT bywa różny po starcie, więc `trackTouchInt()` ustala go w trakcie pracy (stały przez 2 s). Statystyki (`statSleepMs`, `statWifiMs`, `statTouchWakes`) idą do HA jako atrybuty raportu baterii.
+- **Odporność**: łączenie z WiFi bez blokowania (`superviseWiFi`, próba maks. `WIFI_CONNECT_TIMEOUT_MS`, przerwa `WIFI_RETRY_MS`), restart po 30 min bez WiFi, task watchdog `WDT_TIMEOUT_S`.
 
 ## Ważne zasady i pułapki
 
@@ -50,6 +51,7 @@ pio device monitor               # log, 115200, z esp32_exception_decoder
 - **Grafika 4 bpp**: `epd_draw_grayscale_image` i `fbPush` pakują 2 piksele w bajt, więc **x i szerokość obszarów muszą być parzyste**, inaczej obraz się przesunie.
 - **Tekst** rysuj tylko do framebuffera (`fbText`, `fbTextScaled`). Tekst nadpisuje piksele w prostokątach znaków: podaj `bg` równe kolorowi tła pod tekstem (np. `TILE_ON_FILL`, `GROUP_FILL` albo 0 w czarnym nagłówku). Unikaj białego tekstu na czarnym tle – na panelu jest mało czytelny.
 - **Fonty** zawierają tylko zakresy ASCII, Latin-1, Latin Extended-A i kilka znaków typograficznych. Brakujące znaki (np. emoji, ▲) się nie rysują. Strzałki rolet są rysowane jako trójkąty `epd_fill_triangle`. Nowe znaki dodasz, generując font skryptem z `scripts/`.
+- **Uśpienie a USB**: w lekkim uśpieniu port USB nie działa (log, wgrywanie). Testuj z podłączonym komputerem (oszczędzanie wyłączone) albo obudź płytkę dotykiem / RESET przed wgraniem. Nie obniżaj mocy nadajnika WiFi – przy ok. -70 dBm połączenie trwało wtedy 19 s.
 - **Pętla główna nie może blokować**: tyka co 20 ms, dotyk jest odpytywany co 300 ms (ograniczenie GT911), a każde zapytanie HTTP ma timeout 4–5 s i resetuje watchdog.
 - Statyczne tablice i proste struktury: kod ma się kompilować w gnu++11, więc nie używaj domyślnych inicjalizatorów pól w strukturach inicjalizowanych agregatowo.
 - **Pliki edytowane poza VS Code**: jeśli plik jest otwarty w edytorze, VS Code może przy zapisie nadpisać zmiany starszą wersją z bufora. Przed commitem sprawdź `git diff`.
@@ -66,4 +68,4 @@ pio device monitor               # log, 115200, z esp32_exception_decoder
 
 ## Do zrobienia
 
-Aktualna lista jest w README (sekcja „Do zrobienia”): tryb uśpienia dla dłuższej pracy na baterii. Automatyzacje rolet są już zrobione w HA.
+Aktualna lista jest w README (sekcja „Do zrobienia”). Oszczędzanie energii jest zrobione – zostało zmierzenie czasu pracy na baterii. Automatyzacje rolet są zrobione w HA.

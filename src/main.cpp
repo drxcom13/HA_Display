@@ -13,7 +13,7 @@
  *   Najbliższe wydarzenia
  *   pon 23.11  Wywóz: Zmieszane                                       [lightning]
  *   wt 24.11  Wywóz: Bio
- *   Aktualizacja 13:50  ·  WiFi -58 dBm  [battery] 85%
+ *   Aktualizacja 13:50  ·  sygnał WiFi dobry  [battery] 85%
  *
  * Screen 2 "Sterowanie" - toggle tiles (4x3, max 12), configured in TILE_CFG
  *   +-----------+ +-----------+ +-----------+ +-----------+
@@ -79,6 +79,8 @@
 #include <Preferences.h>
 #include <esp_task_wdt.h>
 #include <esp_idf_version.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include <time.h>
 #include <Wire.h>
 #include <TouchDrvGT911.hpp>   // SensorLib (lib_deps)
@@ -146,7 +148,7 @@ static const char *NTP_2   = "time.google.com";
 
 static const unsigned long DATA_INTERVAL_MS      = 5UL * 60UL * 1000UL;  // normal HA poll (HA refreshes every 15 min)
 static const unsigned long RETRY_INTERVALS_MS[]  = {60UL * 1000UL, 2UL * 60UL * 1000UL, 5UL * 60UL * 1000UL}; // after failures
-static const unsigned long WIFI_RETRY_MS         = 30UL * 1000UL;        // non-blocking WiFi.reconnect() interval
+static const unsigned long WIFI_RETRY_MS         = 30UL * 1000UL;        // pause after a failed connection attempt
 static const unsigned long WIFI_RESTART_AFTER_MS = 30UL * 60UL * 1000UL; // reboot after 30 min without WiFi
 static const long STALE_AFTER_S                  = 60L * 60L;            // data older than 1 h is "nieaktualne"
 static const int FULL_REFRESH_MINUTE             = 0;                    // full refresh once per hour (anti-ghosting)
@@ -156,6 +158,16 @@ static const unsigned long SCREEN_TIMEOUT_MS     = 60UL * 1000UL;        // scre
 static const unsigned long ENERGY_TIMEOUT_MS     = 5UL * 60UL * 1000UL;  // screen 4 stays longer
 static const unsigned long ENERGY_POLL_MS        = 60UL * 1000UL;        // current energy values (only on screen 4)
 static const unsigned long TOUCH_POLL_MS         = 300;                  // GT911 poll interval (LilyGo issue #143)
+
+// Power saving on battery. Skipped while a PC is connected over USB (log, screenshots).
+//   - CPU at CPU_MHZ
+//   - WiFi is switched on only for HA requests (data every 5 min, screens 2-4, after a touch)
+//   - on screen 1 with WiFi off the board light-sleeps until the next minute / fetch / touch (GT911 INT)
+static const uint32_t CPU_MHZ                    = 80;
+static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15UL * 1000UL;      // one connection attempt
+static const unsigned long ONLINE_AFTER_TOUCH_MS = 30UL * 1000UL;        // keep WiFi up after a touch on screen 1
+static const unsigned long ACTION_WAIT_ONLINE_MS = 6UL * 1000UL;         // tile / cover action waits this long for WiFi
+static const unsigned long MAX_SLEEP_MS          = 60UL * 1000UL;
 static const uint8_t GRAY = 9;                                           // 0 = black, 15 = white
 static const uint8_t TILE_ON_FILL = 12;                                  // light gray background of an "on" tile
 
@@ -263,8 +275,27 @@ static String lastError;
 static time_t dataTs = 0;                       // epoch of the last successful fetch (0 = unknown)
 static unsigned long dataMs = 0;                // millis() of the last successful fetch (0 = never in this boot)
 
-static unsigned long wifiLostSinceMs = 0;
-static unsigned long lastWifiRetryMs = 0;
+static unsigned long wifiLostSinceMs = 0;      // first failed connection attempt (0 = WiFi fine)
+static unsigned long wifiFailMs = 0;           // last failed attempt (retry pause)
+static unsigned long wifiStartMs = 0;          // start of the current connection attempt
+static bool wifiOn = false;                    // radio started (connecting or connected)
+static bool wifiUp = false;                    // connected (seen by superviseWiFi)
+static bool haveBssid = false;                 // AP channel/BSSID known -> faster reconnect
+static int32_t wifiChannel = 0;
+static uint8_t wifiBssid[6];
+static int lastRssi = 0;                       // RSSI at the last connection, for the status line
+static bool powerSave = false;                 // on battery (no PC on USB)
+static int8_t powerSaveOverride = -1;          // serial "ps 1" / "ps 0" (testing), -1 = automatic
+static int touchIdleLevel = -1;                // GT911 INT level without touch (-1 = unknown, no wake on touch)
+static int touchIntLevel = -1;                 // last INT level seen by trackTouchInt()
+static unsigned long touchIntStableSince = 0;  // since when INT has kept that level
+
+// Power statistics since the last battery report (sent to HA as attributes)
+static unsigned long statSinceMs = 0;
+static unsigned long statSleepMs = 0;
+static unsigned long statWifiMs = 0;
+static unsigned long statWifiOnSinceMs = 0;
+static uint32_t statTouchWakes = 0;
 
 static int lastMinute = -1;
 static int lastFullRefreshHour = -1;
@@ -964,49 +995,89 @@ static bool timeValid(struct tm &t)
     return getLocalTime(&t, 0) && t.tm_year > (2020 - 1900);
 }
 
-// Blocking connect - used only in setup()
-static void connectWiFiBlocking(uint32_t timeoutMs)
+// ---------- WiFi on demand ----------
+static void wifiStart()
 {
-    Serial.printf("Connecting to WiFi: %s\n", WIFI_SSID);
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(false);
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-    unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
-        delay(250);
-        esp_task_wdt_reset();
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf("WiFi connected, IP: %s, RSSI %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    } else {
-        Serial.println("WiFi connect failed");
-    }
+    if (haveBssid) WiFi.begin(WIFI_SSID, WIFI_PASSWORD, wifiChannel, wifiBssid);
+    else WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    wifiOn = true;
+    wifiUp = false;
+    wifiStartMs = millis();
+    statWifiOnSinceMs = wifiStartMs;
 }
 
-// Non-blocking WiFi supervision - called from loop()
-static void superviseWiFi()
+static void wifiStop()
+{
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    if (wifiOn) statWifiMs += millis() - statWifiOnSinceMs;
+    wifiOn = false;
+    wifiUp = false;
+    Serial.println("[WiFi] off");
+}
+
+// Starts / stops the radio as `wanted` says and tracks failures. Called once per loop tick.
+static void superviseWiFi(bool wanted)
 {
     unsigned long now = millis();
     if (WiFi.status() == WL_CONNECTED) {
-        if (wifiLostSinceMs) Serial.println("WiFi back");
-        wifiLostSinceMs = 0;
+        if (!wifiUp) {
+            wifiUp = true;
+            lastRssi = WiFi.RSSI();
+            wifiChannel = WiFi.channel();
+            memcpy(wifiBssid, WiFi.BSSID(), 6);
+            haveBssid = true;
+            Serial.printf("[WiFi] connected in %lu ms, IP %s, RSSI %d dBm\n", now - wifiStartMs,
+                          WiFi.localIP().toString().c_str(), lastRssi);
+            wifiLostSinceMs = 0;
+            wifiFailMs = 0;
+        }
+        if (!wanted) wifiStop();
         return;
     }
-    if (!wifiLostSinceMs) {
-        wifiLostSinceMs = now;
-        Serial.println("WiFi lost");
+    if (wifiUp) {                                  // dropped while in use: start a new attempt
+        Serial.println("[WiFi] lost");
+        wifiUp = false;
+        wifiStartMs = now;
     }
-    if (now - lastWifiRetryMs >= WIFI_RETRY_MS) {
-        lastWifiRetryMs = now;
-        WiFi.reconnect();
+    if (!wanted) {
+        if (wifiOn) wifiStop();
+        return;
     }
-    if (now - wifiLostSinceMs >= WIFI_RESTART_AFTER_MS) {
+    if (!wifiOn) {
+        if (wifiFailMs && now - wifiFailMs < WIFI_RETRY_MS) return;
+        wifiStart();
+        return;
+    }
+    if (now - wifiStartMs >= WIFI_CONNECT_TIMEOUT_MS) {
+        Serial.println("[WiFi] connection attempt failed");
+        if (!wifiLostSinceMs) wifiLostSinceMs = now;
+        wifiFailMs = now;
+        haveBssid = false;                         // the AP may have changed its channel
+        wifiStop();
+    }
+    if (wifiLostSinceMs && now - wifiLostSinceMs >= WIFI_RESTART_AFTER_MS) {
         Serial.println("No WiFi for too long - restarting");
         delay(100);
         ESP.restart();
     }
+}
+
+// Blocking wait for WiFi (setup, tile / cover actions). Starts the radio if needed.
+static bool waitOnline(unsigned long timeoutMs)
+{
+    if (WiFi.status() == WL_CONNECTED) return true;
+    if (!wifiOn) wifiStart();
+    unsigned long t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
+        delay(50);
+        esp_task_wdt_reset();
+    }
+    superviseWiFi(true);                           // record the connection (RSSI, BSSID)
+    return WiFi.status() == WL_CONNECTED;
 }
 
 // Resolve "xxx.local" through mDNS (plain HTTPClient on ESP32 cannot always do it)
@@ -1159,7 +1230,7 @@ static void toggleTile(int i)
 {
     Serial.printf("[Tile %d] toggle %s\n", i, TILE_CFG[i].entity);
     TileState &t = tiles[i];
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!waitOnline(ACTION_WAIT_ONLINE_MS)) {
         t.note = "brak WiFi";
         t.dirty = true;
         lastTilePoll = millis();
@@ -1196,8 +1267,8 @@ static void coverAction(int i, int button)
     static const char *NOTE[3] = {"otwieranie...", "stop", "zamykanie..."};
     TileState &t = covers[i];
     Serial.printf("[Cover %d] cover.%s %s\n", i, SERVICE[button], COVER_CFG[i].entity);
-    lastTilePoll = millis();
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!waitOnline(ACTION_WAIT_ONLINE_MS)) {
+        lastTilePoll = millis();
         t.note = "brak WiFi";
         t.dirty = true;
         tilePollDelay = 3000;
@@ -1206,6 +1277,7 @@ static void coverAction(int i, int button)
     String payload, err;
     bool connErr;
     String body = String("{\"entity_id\":\"") + COVER_CFG[i].entity + "\"}";
+    lastTilePoll = millis();
     if (!haRequest("POST", String("/api/services/cover/") + SERVICE[button], body, payload, err, connErr)) {
         Serial.printf("[Cover %d] action failed: %s\n", i, err.c_str());
         t.note = "błąd";
@@ -1221,11 +1293,23 @@ static void reportBattery()
 {
     lastBattReport = millis();
     if (battPct < 0 || WiFi.status() != WL_CONNECTED || failSinceMs) return;
-    char body[256];
+    // Power statistics since the last report: share of time asleep / with WiFi on, wake-ups by touch
+    unsigned long now = millis(), span = now - statSinceMs;
+    unsigned long wifiMs = statWifiMs + (wifiOn ? now - statWifiOnSinceMs : 0);
+    if (wifiMs > span) wifiMs = span;
+    int sleepPct = span ? (int)(100.0f * statSleepMs / span + 0.5f) : 0;
+    int wifiPct = span ? (int)(100.0f * wifiMs / span + 0.5f) : 0;
+    char body[384];
     snprintf(body, sizeof(body),
              "{\"state\":%d,\"attributes\":{\"unit_of_measurement\":\"%%\",\"device_class\":\"battery\","
-             "\"state_class\":\"measurement\",\"voltage\":%.2f,\"friendly_name\":\"HA Display bateria\"}}",
-             battPct, battVolt);
+             "\"state_class\":\"measurement\",\"voltage\":%.2f,\"friendly_name\":\"HA Display bateria\","
+             "\"power_save\":%s,\"sleep_pct\":%d,\"wifi_on_pct\":%d,\"touch_wakes\":%u}}",
+             battPct, battVolt, powerSave ? "true" : "false", sleepPct, wifiPct, (unsigned)statTouchWakes);
+    statSinceMs = now;
+    statSleepMs = 0;
+    statWifiMs = 0;
+    statWifiOnSinceMs = now;
+    statTouchWakes = 0;
     String payload, err;
     bool connErr;
     if (!haRequest("POST", String("/api/states/") + ENTITY_BATTERY, body, payload, err, connErr))
@@ -1328,6 +1412,16 @@ static bool fetchHourReadings(const struct tm &today, int h)
     return true;
 }
 
+// Hourly readings still missing (and not in a failure pause) -> keep WiFi up a moment longer
+static bool energyWorkPending()
+{
+    struct tm t;
+    if (!timeValid(t) || failSinceMs || boundaryRetryMs > 1000) return false;
+    if (en.yday != t.tm_yday) return true;
+    for (int h = 0; h <= t.tm_hour; h++) if (!en.hourFetched[h]) return true;
+    return false;
+}
+
 // Background task (all screens): fetch missing hourly readings of today, one request per call
 static void energyBackground()
 {
@@ -1382,13 +1476,14 @@ static void enterScreen(Screen s)
 {
     screen = s;
     Serial.printf("[Screen] %s\n", SCREEN_NAME[s]);
+    // Without WiFi yet (it is switched on by the touch) the loop reads the data as soon as it connects
     bool online = WiFi.status() == WL_CONNECTED;
     if (s == SCREEN_TILES || s == SCREEN_COVERS) {
         if (online) pollTiles();
-        else { lastTilePoll = millis(); tilePollDelay = TILE_POLL_MS; markTilesStale(); }
+        else { lastTilePoll = millis(); tilePollDelay = 0; }
     } else if (s == SCREEN_ENERGY) {
         if (online) fetchEnergyNow();
-        else { lastEnergyPoll = millis(); energyPollDelay = ENERGY_POLL_MS; en.nowStale = true; }
+        else { lastEnergyPoll = millis(); energyPollDelay = 0; }
     }
 }
 
@@ -1417,10 +1512,33 @@ static bool initTouch()
         return false;
     }
     touch.setMaxCoordinates(EPD_WIDTH, EPD_HEIGHT);
+    pinMode(TOUCH_INT, INPUT);                // GT911 drives INT on touch: used to wake from light sleep
     touch.setSwapXY(true);
     touch.setMirrorXY(false, true);
     Serial.printf("Touch: GT911 at 0x%02X\n", addr);
     return true;
+}
+
+// Learn the GT911 INT idle level: the level it keeps for TOUCH_INT_STABLE_MS while no finger is down.
+// Light sleep wakes on the opposite level.
+#define TOUCH_INT_STABLE_MS 2000
+static void trackTouchInt()
+{
+    if (!touchOk) return;
+    unsigned long now = millis();
+    int lv = digitalRead(TOUCH_INT);
+    if (lv != touchIntLevel) {
+        touchIntLevel = lv;
+        touchIntStableSince = now;
+    } else if (!touchWasDown && now - touchIntStableSince >= TOUCH_INT_STABLE_MS && touchIdleLevel != lv) {
+        touchIdleLevel = lv;
+        Serial.printf("[Touch] INT (GPIO%d) idle level %d\n", TOUCH_INT, lv);
+    }
+}
+
+static bool touchIntIdle()
+{
+    return touchIdleLevel >= 0 && touchIntLevel == touchIdleLevel && millis() - touchIntStableSince >= TOUCH_INT_STABLE_MS;
 }
 
 // Returns true when a new tap (finger down) was detected; x/y are screen coordinates
@@ -1475,7 +1593,8 @@ static bool fetchHaData()
         dataTs = haveTime ? time(nullptr) : 0;
         saveCache();
         lastError = "";
-        Serial.printf("[HA] ok. W: %s | 1: %s | 2: %s | 3: %s\n", newWeather.c_str(),
+        Serial.printf("[HA] ok (RSSI %d dBm, CPU %lu MHz). W: %s | 1: %s | 2: %s | 3: %s\n", WiFi.RSSI(),
+                      (unsigned long)getCpuFrequencyMhz(), newWeather.c_str(),
                       newLines[0].c_str(), newLines[1].c_str(), newLines[2].c_str());
         return true;
     }
@@ -1533,14 +1652,13 @@ static void updateStatusAndStaleness()
     String dataTime = formatDataTime();
     String dataPart = dataTime.length() ? String("dane ") + dataTime : String("brak danych");
 
-    if (WiFi.status() != WL_CONNECTED) {
-        status = String("Brak WiFi");
-        if (wifiLostSinceMs) status += String(" od ") + formatAge((millis() - wifiLostSinceMs) / 1000UL);
-        status += String("  ·  ") + dataPart;
+    if (wifiLostSinceMs) {
+        status = String("Brak WiFi od ") + formatAge((millis() - wifiLostSinceMs) / 1000UL) + "  ·  " + dataPart;
     } else if (failSinceMs) {
         status = (lastError == "brak połączenia" ? String("Brak HA") : String("HA: ") + lastError) + " od " + formatAge((millis() - failSinceMs) / 1000UL) + "  ·  " + dataPart;
     } else {
-        status = String("Aktualizacja ") + (dataTime.length() ? dataTime : String("OK")) + "  ·  WiFi " + WiFi.RSSI() + " dBm";
+        const char *sig = lastRssi >= -60 ? "dobry" : (lastRssi >= -72 ? "średni" : "słaby");
+        status = String("Aktualizacja ") + (dataTime.length() ? dataTime : String("OK")) + "  ·  sygnał WiFi " + sig;
     }
     if (battPct >= 0 && battPct <= BATT_LOW_PCT) status = String("Słaba bateria!  ·  ") + status;
     setField(F_STATUS, status);
@@ -1584,6 +1702,43 @@ static void setupWatchdog()
     esp_task_wdt_add(NULL);                   // watch the loop task
 }
 
+// ---------- Light sleep (battery) ----------
+// Sleep on screen 1 while WiFi is off, until the next minute / data fetch / battery reading or a touch.
+// RAM, PSRAM, the framebuffer and the e-paper image are kept; millis() and the clock keep running.
+static void maybeLightSleep()
+{
+    if (!powerSave || screen != SCREEN_INFO || wifiOn) return;
+    unsigned long now = millis();
+    if (touchOk && !touchIntIdle()) return;   // finger on the panel, or INT idle level not known yet
+
+    long ms = (long)MAX_SLEEP_MS;
+    struct tm t;
+    if (timeValid(t)) ms = min(ms, (long)(60 - t.tm_sec) * 1000L + 100);           // next minute
+    ms = min(ms, (long)(lastFetchAttempt + nextFetchDelay - now));
+    ms = min(ms, (long)(lastBattRead + BATT_READ_MS - now));
+    if (wifiFailMs) ms = min(ms, (long)(wifiFailMs + WIFI_RETRY_MS - now));
+    if (ms < 100) return;
+
+    esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000ULL);
+    bool touchWake = touchOk;
+    if (touchWake) {
+        gpio_wakeup_enable((gpio_num_t)TOUCH_INT, touchIdleLevel ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+        esp_sleep_enable_gpio_wakeup();
+    }
+    esp_task_wdt_reset();
+    unsigned long t0 = millis();
+    esp_light_sleep_start();
+    statSleepMs += millis() - t0;
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    if (touchWake) gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+        statTouchWakes++;
+        lastTouchPoll = 0;                    // read the touch controller right away
+        touchIntLevel = -1;                   // INT has left its idle level
+    }
+    esp_task_wdt_reset();
+}
+
 // ---------- Serial screenshot (development) ----------
 // "shot N" + newline over USB serial: switch to screen N (0 = info .. 3 = energy), redraw it and send the
 // framebuffer: a line "SHOT 960 540", then 960*540/2 raw bytes (2 px per byte, low nibble = even x,
@@ -1601,6 +1756,9 @@ static int pollSerialCommand()
             if (l.startsWith("shot ")) {
                 int n = l.substring(5).toInt();
                 if (n >= 0 && n < NAV_COUNT) return n;
+            } else if (l == "ps 1" || l == "ps 0" || l == "ps auto") {   // force power saving on / off (testing)
+                powerSaveOverride = (l == "ps auto") ? -1 : (l == "ps 1");
+                Serial.printf("[Power] power saving: %s\n", l.c_str() + 3);
             }
         } else if (serialLine.length() < 32) {
             serialLine += c;
@@ -1624,6 +1782,8 @@ static void sendScreenshot()
 // ---------- Arduino lifecycle ----------
 void setup()
 {
+    setCpuFrequencyMhz(CPU_MHZ);
+    statSinceMs = millis();             // power statistics cover the boot too
     Serial.begin(115200);
     delay(500);
     Serial.println("\nEPD47 Home Assistant desk display");
@@ -1648,7 +1808,8 @@ void setup()
     // Show last known data straight away (grayed out until confirmed fresh)
     loadCache();
 
-    connectWiFiBlocking(20000);
+    Serial.printf("Connecting to WiFi: %s (CPU %lu MHz)\n", WIFI_SSID, (unsigned long)getCpuFrequencyMhz());
+    if (!waitOnline(20000)) { Serial.println("WiFi connect failed"); wifiLostSinceMs = wifiFailMs = millis(); }
     configTzTime(TZ_INFO, NTP_1, NTP_2);
 
     struct tm t;
@@ -1661,7 +1822,6 @@ void setup()
 
     touchOk = initTouch();
 
-    if (WiFi.status() != WL_CONNECTED) wifiLostSinceMs = millis();
     updateBattery();
     doFetch();
     reportBattery();
@@ -1673,10 +1833,15 @@ void loop()
     esp_task_wdt_reset();
     if (!secretsFilled()) { delay(10000); return; }
 
-    superviseWiFi();
-
     unsigned long now = millis();
     bool full = false;
+
+    // WiFi only when needed (always while a PC is connected over USB)
+    powerSave = powerSaveOverride >= 0 ? powerSaveOverride == 1 : !Serial.isPlugged();
+    bool fetchDue = now - lastFetchAttempt >= nextFetchDelay;
+    bool wifiWanted = !powerSave || screen != SCREEN_INFO || fetchDue ||
+                      now - lastInteractionMs < ONLINE_AFTER_TOUCH_MS || (wifiUp && energyWorkPending());
+    superviseWiFi(wifiWanted);
 
     struct tm t;
     if (timeValid(t) && t.tm_min != lastMinute) {
@@ -1745,6 +1910,7 @@ void loop()
     // Tile states - only while screen 2 or 3 is shown; skipped while HA is down
     if ((screen == SCREEN_TILES || screen == SCREEN_COVERS) && now - lastTilePoll >= tilePollDelay) {
         if (WiFi.status() == WL_CONNECTED && !failSinceMs) pollTiles();
+        else if (wifiOn && !wifiLostSinceMs) { lastTilePoll = now; tilePollDelay = 300; }   // still connecting
         else {
             lastTilePoll = now;
             tilePollDelay = TILE_POLL_MS;
@@ -1755,6 +1921,7 @@ void loop()
     // Energy: current values only on screen 4, hourly readings in the background
     if (screen == SCREEN_ENERGY && now - lastEnergyPoll >= energyPollDelay) {
         if (WiFi.status() == WL_CONNECTED && !failSinceMs) fetchEnergyNow();
+        else if (wifiOn && !wifiLostSinceMs) { lastEnergyPoll = now; energyPollDelay = 300; }  // still connecting
         else {
             lastEnergyPoll = now;
             energyPollDelay = ENERGY_POLL_MS;
@@ -1769,20 +1936,24 @@ void loop()
         updateBattery();
         if ((before <= BATT_LOW_PCT) != (battPct <= BATT_LOW_PCT)) updateStatusAndStaleness();
     }
-    if (now - lastBattReport >= BATT_REPORT_MS) reportBattery();
-
-    if (now - lastFetchAttempt >= nextFetchDelay) {
+    // HA data (the battery report rides along, so WiFi is not switched on just for it)
+    if (fetchDue) {
         if (WiFi.status() == WL_CONNECTED) {
             doFetch();
-        } else {
-            lastFetchAttempt = now;          // no WiFi: don't block, just refresh the status
+            if (millis() - lastBattReport >= BATT_REPORT_MS - 30000UL) reportBattery();   // fetch and report share the 5 min cycle
+        } else if (!wifiOn) {
+            lastFetchAttempt = now;          // connection attempt failed: back off, just refresh the status
             nextFetchDelay = RETRY_INTERVALS_MS[0];
             updateStatusAndStaleness();
-        }
+        }                                    // else: still connecting
+    } else if (wifiUp && millis() - lastBattReport >= BATT_REPORT_MS) {
+        reportBattery();
     }
 
     if (full) drawFull();
     else drawDirty();
 
+    trackTouchInt();
+    maybeLightSleep();
     delay(20);   // short tick (touch is polled every TOUCH_POLL_MS)
 }
