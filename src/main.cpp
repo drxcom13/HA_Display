@@ -362,54 +362,8 @@ static String fitText(const GFXfont *font, const String &in, int32_t maxWidth)
     return "";
 }
 
-static void drawText(const GFXfont *font, const String &text, int32_t x, int32_t y, bool gray)
-{
-    if (text.length() == 0) return;
-    FontProperties props = {};
-    props.fg_color = gray ? GRAY : 0;
-    props.bg_color = 15;
-    props.fallback_glyph = 0;
-    props.flags = 0;
-    write_mode(font, text.c_str(), &x, &y, NULL, BLACK_ON_WHITE, &props);
-}
-
-static void drawFieldScaled(Field &f, bool clearFirst);
+static void drawField(Field &f, bool clearFirst = true);
 static void drawBatteryAt(int32_t x, int32_t baseline);
-
-static void drawField(Field &f, bool clearFirst = true)
-{
-    if (f.scale > 1) { drawFieldScaled(f, clearFirst); return; }
-    if (clearFirst) epd_clear_area(f.area);
-    bool status = &f == &fields[F_STATUS];
-    String t = fitText(f.font, f.text, f.area.width - (status ? BATT_RESERVE_W : 0));
-    int32_t x = f.center ? f.area.x + (f.area.width - textWidth(f.font, t)) / 2 : f.area.x;
-    drawText(f.font, t, x, f.area.y + f.baseline, f.gray);
-    if (status) drawBatteryAt(x + textWidth(f.font, t) + 20, f.area.y + f.baseline);
-    f.dirty = false;
-}
-
-// Filled rectangle in a gray level 0 (black) .. 15 (white). No framebuffer needed.
-static void fillRect(int32_t x, int32_t y, int32_t w, int32_t h, uint8_t level)
-{
-    if (w <= 0 || h <= 0) return;
-    int32_t bw = (w + 1) / 2;
-    size_t bytes = (size_t)bw * h;
-    uint8_t *buf = (uint8_t *)malloc(bytes);
-    if (!buf) return;
-    memset(buf, (level << 4) | level, bytes);
-    Rect_t area = {x, y, bw * 2, h};
-    epd_draw_grayscale_image(area, buf);
-    free(buf);
-}
-
-static void frameRect(const Rect_t &r, int32_t t)
-{
-    fillRect(r.x, r.y, r.width, t, 0);                       // top
-    fillRect(r.x, r.y + r.height - t, r.width, t, 0);        // bottom
-    fillRect(r.x, r.y, t, r.height, 0);                      // left
-    fillRect(r.x + r.width - t, r.y, t, r.height, 0);        // right
-}
-
 
 static Rect_t coverRect(int i)
 {
@@ -441,7 +395,9 @@ static void wrapTwoLines(const GFXfont *font, const String &text, int32_t maxWid
     l2 = fitText(font, text.substring(cut + 1), maxWidth);
 }
 
-// ---------- Tile rendering (composed in a PSRAM framebuffer, pushed in one pass) ----------
+// ---------- Rendering ----------
+// Every screen is composed in a PSRAM framebuffer and pushed to the panel area by area, so `fb` always
+// mirrors the panel (used for the serial screenshot, see sendScreenshot()).
 static uint8_t *fb = nullptr;                 // EPD_WIDTH x EPD_HEIGHT, 4 bpp
 
 static void fbFill(int32_t x, int32_t y, int32_t w, int32_t h, uint8_t level)
@@ -529,15 +485,20 @@ static int32_t centerX(const GFXfont *font, const String &s, int32_t x, int32_t 
     return x + (w - textWidth(font, s)) / 2;
 }
 
-// Big field (scale 2) on screen 1: composed in fb and pushed, since direct drawing cannot scale
-static void drawFieldScaled(Field &f, bool clearFirst)
+// Screen 1 field: composed in fb (font scale 1 or 2) and pushed; the status line also gets the battery
+static void drawField(Field &f, bool clearFirst)
 {
     f.dirty = false;
     if (!fb) return;
     fbFill(f.area.x, f.area.y, f.area.width, f.area.height, 15);
-    String t = fitText(f.font, f.text, f.area.width / f.scale);
-    int32_t x = f.center ? f.area.x + (f.area.width - textWidth(f.font, t) * f.scale) / 2 : f.area.x;
-    fbTextScaled(f.font, t, x, f.area.y + f.baseline, f.gray ? GRAY : 0, 15, f.scale);
+    bool status = &f == &fields[F_STATUS];
+    String t = fitText(f.font, f.text, f.area.width / f.scale - (status ? BATT_RESERVE_W : 0));
+    int32_t tw = textWidth(f.font, t) * f.scale;
+    int32_t x = f.center ? f.area.x + (f.area.width - tw) / 2 : f.area.x;
+    uint8_t fg = f.gray ? GRAY : 0;
+    if (f.scale > 1) fbTextScaled(f.font, t, x, f.area.y + f.baseline, fg, 15, f.scale);
+    else fbText(f.font, t, x, f.area.y + f.baseline, fg, 15);
+    if (status) drawBatteryAt(x + tw + 20, f.area.y + f.baseline);
     if (clearFirst) epd_clear_area(f.area);
     fbPush(f.area);
 }
@@ -913,23 +874,22 @@ static void updateBattery()
     Serial.printf("[Batt] %.2f V (avg %.2f V) -> %d%%\n", v, battVolt, pct);
 }
 
-// Battery symbol + percent, left edge at x, text on `baseline` (direct drawing, screen 1 status line)
+// Battery symbol + percent into fb, left edge at x, text on `baseline` (screen 1 status line)
 static void drawBatteryAt(int32_t x, int32_t baseline)
 {
-    if (battPct < 0) return;
+    if (battPct < 0 || !fb) return;
     bool low = battPct <= BATT_LOW_PCT;
-    x &= ~1;                                                      // even x (2 px per byte)
     int32_t y = baseline - BATT_ICON_H + 2;
     Rect_t body = {x, y, BATT_ICON_W, BATT_ICON_H};
-    frameRect(body, 2);
-    fillRect(x + BATT_ICON_W, y + 6, 4, BATT_ICON_H - 12, 0);   // tip
+    fbFrame(body, 2);
+    fbFill(x + BATT_ICON_W, y + 6, 4, BATT_ICON_H - 12, 0);     // tip
     int32_t innerW = BATT_ICON_W - 8;
-    int32_t fillW = (innerW * battPct / 100) & ~1;
+    int32_t fillW = innerW * battPct / 100;
     if (battPct > 0 && fillW < 2) fillW = 2;
-    if (fillW > 0) fillRect(x + 4, y + 4, fillW, BATT_ICON_H - 8, low ? 0 : 4);
+    if (fillW > 0) fbFill(x + 4, y + 4, fillW, BATT_ICON_H - 8, low ? 0 : 4);
 
     const GFXfont *f = low ? &PlSansBold : &PlSans;
-    drawText(f, String(battPct) + "%", x + BATT_ICON_W + 12, baseline, false);
+    fbText(f, String(battPct) + "%", x + BATT_ICON_W + 12, baseline, 0, 15);
 }
 
 // Draw only what changed on the current screen (partial refresh)
@@ -959,8 +919,11 @@ static void drawFull()
 {
     epd_poweron();
     epd_clear();
-    if (screen == SCREEN_INFO) {
-        fillRect(SEP_X, SEP_Y, SEP_W, SEP_H, 0);
+    if (fb) memset(fb, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);              // fb mirrors the cleared panel
+    if (screen == SCREEN_INFO && fb) {
+        Rect_t sep = {SEP_X, SEP_Y, SEP_W, SEP_H};
+        fbFill(sep.x, sep.y, sep.width, sep.height, 0);
+        fbPush(sep);
         for (int i = 0; i < F_COUNT; i++) drawField(fields[i], false);   // screen already cleared
     } else if (screen == SCREEN_TILES) {
         for (int i = 0; i < TILE_COUNT; i++) drawToggleTile(i, false);
@@ -1621,6 +1584,43 @@ static void setupWatchdog()
     esp_task_wdt_add(NULL);                   // watch the loop task
 }
 
+// ---------- Serial screenshot (development) ----------
+// "shot N" + newline over USB serial: switch to screen N (0 = info .. 3 = energy), redraw it and send the
+// framebuffer: a line "SHOT 960 540", then 960*540/2 raw bytes (2 px per byte, low nibble = even x,
+// 0 = black .. 15 = white). scripts/screenshot.py turns it into PNG files.
+static String serialLine;
+
+static int pollSerialCommand()
+{
+    while (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == '\n' || c == '\r') {
+            String l = serialLine;
+            serialLine = "";
+            l.trim();
+            if (l.startsWith("shot ")) {
+                int n = l.substring(5).toInt();
+                if (n >= 0 && n < NAV_COUNT) return n;
+            }
+        } else if (serialLine.length() < 32) {
+            serialLine += c;
+        }
+    }
+    return -1;
+}
+
+static void sendScreenshot()
+{
+    if (!fb) { Serial.println("SHOT ERR"); return; }
+    Serial.printf("SHOT %d %d\n", EPD_WIDTH, EPD_HEIGHT);
+    const size_t n = EPD_WIDTH * EPD_HEIGHT / 2;
+    for (size_t i = 0; i < n; i += 4096) {
+        Serial.write(fb + i, min((size_t)4096, n - i));
+        esp_task_wdt_reset();
+    }
+    Serial.flush();
+}
+
 // ---------- Arduino lifecycle ----------
 void setup()
 {
@@ -1718,6 +1718,16 @@ void loop()
         } else {
             energyPollDelay = 0;             // energy screen: tap refreshes the values
         }
+    }
+
+    // Development: screenshot of a screen on request over USB serial
+    int shot = pollSerialCommand();
+    if (shot >= 0) {
+        lastInteractionMs = millis();
+        enterScreen((Screen)shot);
+        drawFull();
+        sendScreenshot();
+        full = false;
     }
 
     // Touch actions may have just polled HA (lastTilePoll / lastEnergyPoll = millis()); an older `now`

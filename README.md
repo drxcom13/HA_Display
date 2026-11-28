@@ -2,8 +2,11 @@
 
 Wyświetlacz na biurko z Home Assistant na **LilyGo T5 4.7" e-paper (ESP32-S3, 960×540, dotyk GT911)**.
 
-![Ekran 1](docs/preview.png)
-![Ekran 2](docs/preview_tiles.png)
+| Info | Sterowanie |
+|---|---|
+| ![Info](docs/preview.png) | ![Sterowanie](docs/preview_tiles.png) |
+| **Rolety** | **Energia** |
+| ![Rolety](docs/preview_covers.png) | ![Energia](docs/preview_energy.png) |
 
 ## Struktura projektu
 
@@ -13,11 +16,12 @@ HA_Display/
 ├── boards/T5-ePaper-S3.json definicja płytki
 ├── src/
 │   ├── main.cpp            firmware
-│   ├── plsans.h, plsans_bold.h   fonty z polskimi znakami (plclock.h – dawny font zegara, nieużywany)
+│   ├── plsans.h, plsans_bold.h   fonty z polskimi znakami
 │   ├── secrets.h           WiFi + token HA (nie trafia do gita)
 │   └── secrets.example.h   wzór secrets.h
 ├── lib/LilyGo-EPD47/       sterownik ekranu z repo LilyGo-EPD47 (gałąź esp32s3) + zlib, licencja GPL-3.0
 ├── scripts/fontconvert_pil.py   generator fontów (Pillow)
+├── scripts/screenshot.py   zrzuty ekranów z płytki do docs/ (przez USB)
 ├── docs/                   podglądy ekranów
 └── CLAUDE.md               opis projektu dla Claude Code
 ```
@@ -51,7 +55,7 @@ Firmware odpytuje HA co 5 min. Przy błędzie zostawia ostatnie poprawne dane, a
 
 **Pierwsze uruchomienie:** w `src/secrets.h` uzupełnij WiFi i token HA (Profil → Bezpieczeństwo → Tokeny o długim czasie życia).
 
-**Fonty z polskimi znakami:** `plsans.h` (DejaVu Sans 13 pt) i `plsans_bold.h` (DejaVu Sans Bold 16 pt). Duże napisy (dzień, data, wartości energii) to te same fonty rysowane 2× większe (`fbTextScaled`). `plclock.h` (DejaVu Sans Bold 60 pt, cyfry) został po usuniętym zegarze i nie jest używany.
+**Fonty z polskimi znakami:** `plsans.h` (DejaVu Sans 13 pt) i `plsans_bold.h` (DejaVu Sans Bold 16 pt). Duże napisy (dzień, data, wartości energii) to te same fonty rysowane 2× większe (`fbTextScaled`).
 Są wygenerowane skryptem `scripts/fontconvert_pil.py`, który wymaga tylko Pillow, np.:
 ```
 python scripts/fontconvert_pil.py PlSans 13 DejaVuSans.ttf --compress > src/plsans.h
@@ -139,11 +143,13 @@ Wartość dzienna to obecny stan licznika minus stan o północy. Stany licznik�
 
 Jeśli kontroler dotyku nie zostanie wykryty, ikony się nie rysują i dostępny jest tylko ekran 1.
 
-Podglądy w `docs/` pokazują jeszcze wcześniejszy układ (z zegarem).
+**Podglądy w `docs/`** to prawdziwe zrzuty z płytki. Firmware składa każdy ekran we framebufferze, a na polecenie `shot N` z portu szeregowego (N = 0 Info, 1 Sterowanie, 2 Rolety, 3 Energia) przełącza ekran i wysyła jego obraz. Skrypt zapisuje cztery pliki PNG (zamknij wcześniej monitor portu):
+```
+~/.platformio/penv/Scripts/python.exe scripts/screenshot.py COM11 docs
+```
 
 ## Do zrobienia
 
 - [x] **Kafelki rolet** (▲ ■ ▼, wyróżnione grupy), grupy dół / góra / wszystkie jako pomocnicy w HA, osobny ekran z dużymi przyciskami.
-- [ ] **Automatyzacje rolet** w HA, np. według pory dnia lub słońca.
 - [x] **Ekran energii:** bilans dnia (produkcja PV, zużycie, pobór i oddanie) i wykres godzinowy.
 - [ ] **Tryb uśpienia** (deep sleep, budzenie dotykiem lub co kilka minut) dla dłuższej pracy na baterii.
