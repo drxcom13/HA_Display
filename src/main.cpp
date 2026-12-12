@@ -81,6 +81,7 @@
 #include <esp_idf_version.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <time.h>
 #include <Wire.h>
 #include <TouchDrvGT911.hpp>   // SensorLib (lib_deps)
@@ -159,15 +160,24 @@ static const unsigned long ENERGY_TIMEOUT_MS     = 5UL * 60UL * 1000UL;  // scre
 static const unsigned long ENERGY_POLL_MS        = 60UL * 1000UL;        // current energy values (only on screen 4)
 static const unsigned long TOUCH_POLL_MS         = 300;                  // GT911 poll interval (LilyGo issue #143)
 
-// Power saving on battery. Skipped while a PC is connected over USB (log, screenshots).
-//   - CPU at CPU_MHZ
-//   - WiFi is switched on only for HA requests (data every 5 min, screens 2-4, after a touch)
-//   - on screen 1 with WiFi off the board light-sleeps until the next minute / fetch / touch (GT911 INT)
+// Power saving on battery (1000 mAh). Skipped while a PC is connected over USB (log, screenshots).
+//   - CPU at CPU_MHZ; WiFi only for HA requests (data, screens 2-4, after a touch)
+//   - after DEEP_SLEEP_IDLE_MS on screen 1 without touch the board goes to deep sleep: the e-paper keeps
+//     the image without power. A timer wakes it every DEEP_SLEEP_REFRESH_MIN (on the full hour) for a few
+//     seconds to refresh the data and redraw only the fields that changed; the WAKE_BUTTON (or RST) wakes
+//     the full touch UI. Touch cannot wake the board (GT911 INT is not an RTC pin).
+//   - below BATT_CUTOFF_V the screen says "Naładuj baterię" and the board sleeps until BATT_RESUME_V
 static const uint32_t CPU_MHZ                    = 80;
 static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15UL * 1000UL;      // one connection attempt
 static const unsigned long ONLINE_AFTER_TOUCH_MS = 30UL * 1000UL;        // keep WiFi up after a touch on screen 1
 static const unsigned long ACTION_WAIT_ONLINE_MS = 6UL * 1000UL;         // tile / cover action waits this long for WiFi
-static const unsigned long MAX_SLEEP_MS          = 60UL * 1000UL;
+static const unsigned long DEEP_SLEEP_IDLE_MS    = 60UL * 1000UL;        // screen 1 without touch -> deep sleep
+static const uint32_t DEEP_SLEEP_REFRESH_MIN     = 60;                   // timer wake-up for a data refresh
+static const uint32_t FULL_REFRESH_EVERY_S       = 6UL * 3600UL;         // full e-paper refresh (ghosting) on timer wake-ups
+static const float BATT_CUTOFF_V                 = 3.30f;                // protect the Li-ion cell
+static const float BATT_RESUME_V                 = 3.50f;                // hysteresis: run again after charging
+static const uint32_t LOW_BATT_CHECK_S           = 3600;                 // voltage check while the battery is too low
+static const gpio_num_t WAKE_BUTTON              = GPIO_NUM_21;          // user button IO21 (RTC GPIO, active low)
 static const uint8_t GRAY = 9;                                           // 0 = black, 15 = white
 static const uint8_t TILE_ON_FILL = 12;                                  // light gray background of an "on" tile
 
@@ -286,16 +296,30 @@ static uint8_t wifiBssid[6];
 static int lastRssi = 0;                       // RSSI at the last connection, for the status line
 static bool powerSave = false;                 // on battery (no PC on USB)
 static int8_t powerSaveOverride = -1;          // serial "ps 1" / "ps 0" (testing), -1 = automatic
-static int touchIdleLevel = -1;                // GT911 INT level without touch (-1 = unknown, no wake on touch)
-static int touchIntLevel = -1;                 // last INT level seen by trackTouchInt()
-static unsigned long touchIntStableSince = 0;  // since when INT has kept that level
+static bool sleepImage = false;                // the status line describes the deep-sleep image
+static bool touchStarted = false;              // GT911 driver initialised in this boot (not on timer wake-ups)
+RTC_DATA_ATTR static int rtcResetReason;       // last reset other than a deep-sleep wake-up (reported to HA)
 
+// Kept in RTC memory across deep sleep (lost on reset / power loss)
+#define RTC_MAGIC 0x48414431u
+#define RTC_TEXT_LEN 256
+RTC_DATA_ATTR static uint32_t rtcMagic;
+RTC_DATA_ATTR static char rtcText[F_COUNT][RTC_TEXT_LEN];   // screen 1 fields as last drawn
+RTC_DATA_ATTR static uint8_t rtcGray[F_COUNT];
+RTC_DATA_ATTR static time_t rtcLastFullTs;                    // last full e-paper refresh
+RTC_DATA_ATTR static time_t rtcSleepStartTs;                  // when the board went to deep sleep
+RTC_DATA_ATTR static bool rtcLowBattery;                      // "Naładuj baterię" is on the screen
+RTC_DATA_ATTR static bool rtcTouchOk;                         // touch found at the last interactive start
+RTC_DATA_ATTR static bool rtcHaveBssid;
+RTC_DATA_ATTR static int32_t rtcWifiChannel;
+RTC_DATA_ATTR static uint8_t rtcWifiBssid[6];
+RTC_DATA_ATTR static int rtcLastRssi;
 // Power statistics since the last battery report (sent to HA as attributes)
-static unsigned long statSinceMs = 0;
-static unsigned long statSleepMs = 0;
-static unsigned long statWifiMs = 0;
-static unsigned long statWifiOnSinceMs = 0;
-static uint32_t statTouchWakes = 0;
+RTC_DATA_ATTR static uint64_t rtcSleepMs;
+RTC_DATA_ATTR static uint64_t rtcAwakeMs;
+RTC_DATA_ATTR static uint32_t rtcTimerWakes;
+RTC_DATA_ATTR static uint32_t rtcButtonWakes;
+static unsigned long statSinceMs = 0;          // awake time of this boot counted from here
 
 static int lastMinute = -1;
 static int lastFullRefreshHour = -1;
@@ -1001,19 +1025,18 @@ static void wifiStart()
     WiFi.persistent(false);
     WiFi.setAutoReconnect(false);
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);              // no modem sleep: WiFi is on only briefly, and it lost packets at -70 dBm
     if (haveBssid) WiFi.begin(WIFI_SSID, WIFI_PASSWORD, wifiChannel, wifiBssid);
     else WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     wifiOn = true;
     wifiUp = false;
     wifiStartMs = millis();
-    statWifiOnSinceMs = wifiStartMs;
 }
 
 static void wifiStop()
 {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
-    if (wifiOn) statWifiMs += millis() - statWifiOnSinceMs;
     wifiOn = false;
     wifiUp = false;
     Serial.println("[WiFi] off");
@@ -1293,23 +1316,22 @@ static void reportBattery()
 {
     lastBattReport = millis();
     if (battPct < 0 || WiFi.status() != WL_CONNECTED || failSinceMs) return;
-    // Power statistics since the last report: share of time asleep / with WiFi on, wake-ups by touch
-    unsigned long now = millis(), span = now - statSinceMs;
-    unsigned long wifiMs = statWifiMs + (wifiOn ? now - statWifiOnSinceMs : 0);
-    if (wifiMs > span) wifiMs = span;
-    int sleepPct = span ? (int)(100.0f * statSleepMs / span + 0.5f) : 0;
-    int wifiPct = span ? (int)(100.0f * wifiMs / span + 0.5f) : 0;
+    // Power statistics since the last report: share of time in deep sleep, wake-ups by timer / button
+    unsigned long now = millis();
+    uint64_t awake = rtcAwakeMs + (now - statSinceMs), total = awake + rtcSleepMs;
+    int sleepPct = total ? (int)(100.0 * rtcSleepMs / total + 0.5) : 0;
     char body[384];
     snprintf(body, sizeof(body),
              "{\"state\":%d,\"attributes\":{\"unit_of_measurement\":\"%%\",\"device_class\":\"battery\","
              "\"state_class\":\"measurement\",\"voltage\":%.2f,\"friendly_name\":\"HA Display bateria\","
-             "\"power_save\":%s,\"sleep_pct\":%d,\"wifi_on_pct\":%d,\"touch_wakes\":%u}}",
-             battPct, battVolt, powerSave ? "true" : "false", sleepPct, wifiPct, (unsigned)statTouchWakes);
+             "\"power_save\":%s,\"sleep_pct\":%d,\"timer_wakes\":%u,\"button_wakes\":%u,\"last_reset\":%d}}",
+             battPct, battVolt, powerSave ? "true" : "false", sleepPct, (unsigned)rtcTimerWakes, (unsigned)rtcButtonWakes,
+             rtcResetReason);
     statSinceMs = now;
-    statSleepMs = 0;
-    statWifiMs = 0;
-    statWifiOnSinceMs = now;
-    statTouchWakes = 0;
+    rtcAwakeMs = 0;
+    rtcSleepMs = 0;
+    rtcTimerWakes = 0;
+    rtcButtonWakes = 0;
     String payload, err;
     bool connErr;
     if (!haRequest("POST", String("/api/states/") + ENTITY_BATTERY, body, payload, err, connErr))
@@ -1512,33 +1534,11 @@ static bool initTouch()
         return false;
     }
     touch.setMaxCoordinates(EPD_WIDTH, EPD_HEIGHT);
-    pinMode(TOUCH_INT, INPUT);                // GT911 drives INT on touch: used to wake from light sleep
+    pinMode(TOUCH_INT, INPUT);                // GT911 drives INT on touch (polled with getPoint)
     touch.setSwapXY(true);
     touch.setMirrorXY(false, true);
     Serial.printf("Touch: GT911 at 0x%02X\n", addr);
     return true;
-}
-
-// Learn the GT911 INT idle level: the level it keeps for TOUCH_INT_STABLE_MS while no finger is down.
-// Light sleep wakes on the opposite level.
-#define TOUCH_INT_STABLE_MS 2000
-static void trackTouchInt()
-{
-    if (!touchOk) return;
-    unsigned long now = millis();
-    int lv = digitalRead(TOUCH_INT);
-    if (lv != touchIntLevel) {
-        touchIntLevel = lv;
-        touchIntStableSince = now;
-    } else if (!touchWasDown && now - touchIntStableSince >= TOUCH_INT_STABLE_MS && touchIdleLevel != lv) {
-        touchIdleLevel = lv;
-        Serial.printf("[Touch] INT (GPIO%d) idle level %d\n", TOUCH_INT, lv);
-    }
-}
-
-static bool touchIntIdle()
-{
-    return touchIdleLevel >= 0 && touchIntLevel == touchIdleLevel && millis() - touchIntStableSince >= TOUCH_INT_STABLE_MS;
 }
 
 // Returns true when a new tap (finger down) was detected; x/y are screen coordinates
@@ -1660,6 +1660,8 @@ static void updateStatusAndStaleness()
         const char *sig = lastRssi >= -60 ? "dobry" : (lastRssi >= -72 ? "średni" : "słaby");
         status = String("Aktualizacja ") + (dataTime.length() ? dataTime : String("OK")) + "  ·  sygnał WiFi " + sig;
     }
+    if (sleepImage && !wifiLostSinceMs && !failSinceMs)
+        status = String("Uśpiony, naciśnij przycisk  ·  dane ") + (dataTime.length() ? dataTime : String("--:--"));
     if (battPct >= 0 && battPct <= BATT_LOW_PCT) status = String("Słaba bateria!  ·  ") + status;
     setField(F_STATUS, status);
 }
@@ -1702,41 +1704,130 @@ static void setupWatchdog()
     esp_task_wdt_add(NULL);                   // watch the loop task
 }
 
-// ---------- Light sleep (battery) ----------
-// Sleep on screen 1 while WiFi is off, until the next minute / data fetch / battery reading or a touch.
-// RAM, PSRAM, the framebuffer and the e-paper image are kept; millis() and the clock keep running.
-static void maybeLightSleep()
+// ---------- Deep sleep (battery) ----------
+// Seconds to the next DEEP_SLEEP_REFRESH_MIN boundary (full hour, so midnight is included) + a small margin
+static uint32_t secondsToNextRefresh()
 {
-    if (!powerSave || screen != SCREEN_INFO || wifiOn) return;
-    unsigned long now = millis();
-    if (touchOk && !touchIntIdle()) return;   // finger on the panel, or INT idle level not known yet
-
-    long ms = (long)MAX_SLEEP_MS;
     struct tm t;
-    if (timeValid(t)) ms = min(ms, (long)(60 - t.tm_sec) * 1000L + 100);           // next minute
-    ms = min(ms, (long)(lastFetchAttempt + nextFetchDelay - now));
-    ms = min(ms, (long)(lastBattRead + BATT_READ_MS - now));
-    if (wifiFailMs) ms = min(ms, (long)(wifiFailMs + WIFI_RETRY_MS - now));
-    if (ms < 100) return;
+    if (!timeValid(t)) return DEEP_SLEEP_REFRESH_MIN * 60;
+    uint32_t s = (DEEP_SLEEP_REFRESH_MIN - t.tm_min % DEEP_SLEEP_REFRESH_MIN) * 60 - t.tm_sec + 15;
+    return s < 60 ? s + DEEP_SLEEP_REFRESH_MIN * 60 : s;
+}
 
-    esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000ULL);
-    bool touchWake = touchOk;
-    if (touchWake) {
-        gpio_wakeup_enable((gpio_num_t)TOUCH_INT, touchIdleLevel ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-        esp_sleep_enable_gpio_wakeup();
+// Remember what screen 1 shows, so a timer wake-up redraws only the fields that changed
+static void saveScreenToRtc()
+{
+    for (int i = 0; i < F_COUNT; i++) {
+        strlcpy(rtcText[i], fields[i].text.c_str(), RTC_TEXT_LEN);
+        rtcGray[i] = fields[i].gray;
     }
-    esp_task_wdt_reset();
-    unsigned long t0 = millis();
-    esp_light_sleep_start();
-    statSleepMs += millis() - t0;
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-    if (touchWake) gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
-    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
-        statTouchWakes++;
-        lastTouchPoll = 0;                    // read the touch controller right away
-        touchIntLevel = -1;                   // INT has left its idle level
+    rtcHaveBssid = haveBssid;
+    rtcWifiChannel = wifiChannel;
+    memcpy(rtcWifiBssid, wifiBssid, 6);
+    rtcLastRssi = lastRssi;
+    rtcMagic = RTC_MAGIC;
+}
+
+static void goDeepSleep(uint32_t seconds)
+{
+    Serial.printf("[Power] deep sleep for %lu s\n", (unsigned long)seconds);
+    if (wifiOn) wifiStop();
+    // GT911 asleep with INT held low (a timer wake-up never started the driver: just keep INT low)
+    if (touchStarted) touch.sleep();
+    else { pinMode(TOUCH_INT, OUTPUT); digitalWrite(TOUCH_INT, LOW); }
+    gpio_hold_en((gpio_num_t)TOUCH_INT);
+    gpio_deep_sleep_hold_en();
+    epd_poweroff_all();
+    rtcAwakeMs += millis() - statSinceMs;
+    rtcSleepStartTs = time(nullptr);
+    rtc_gpio_pullup_en(WAKE_BUTTON);
+    rtc_gpio_pulldown_dis(WAKE_BUTTON);
+    esp_sleep_enable_ext1_wakeup(1ULL << WAKE_BUTTON, ESP_EXT1_WAKEUP_ANY_LOW);
+    esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
+    esp_deep_sleep_start();
+}
+
+// Battery below the cut-off: show "Naładuj baterię" once, then sleep and check again every hour
+static bool batteryTooLow()
+{
+    if (!powerSave || battVolt <= 0) return false;
+    return battVolt < (rtcLowBattery ? BATT_RESUME_V : BATT_CUTOFF_V);
+}
+
+static void lowBatterySleep()
+{
+    Serial.printf("[Batt] %.2f V - too low, sleeping\n", battVolt);
+    if (!rtcLowBattery && fb) {
+        epd_poweron();
+        epd_clear();
+        memset(fb, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
+        String l1 = "Naładuj baterię";
+        char l2[96];
+        snprintf(l2, sizeof(l2), "Wyświetlacz wyłączony, żeby chronić baterię (%.2f V).", battVolt);
+        fbTextScaled(&PlSansBold, l1, (EPD_WIDTH - textWidth(&PlSansBold, l1) * 2) / 2, 250, 0, 15, 2);
+        fbText(&PlSans, l2, (EPD_WIDTH - textWidth(&PlSans, l2)) / 2, 330, 0, 15);
+        Rect_t all = {0, 0, EPD_WIDTH, EPD_HEIGHT};
+        fbPush(all);
+        epd_poweroff();
+        rtcLowBattery = true;
+        rtcMagic = 0;                                      // screen 1 must be redrawn in full afterwards
     }
-    esp_task_wdt_reset();
+    goDeepSleep(LOW_BATT_CHECK_S);
+}
+
+// Timer wake-up from deep sleep: refresh the data, redraw what changed on screen 1, sleep again
+static void timerRefresh()
+{
+    rtcTimerWakes++;
+    screen = SCREEN_INFO;
+    sleepImage = true;
+    touchOk = rtcTouchOk;                                  // only for drawing the navigation icons
+    updateBattery();
+    if (batteryTooLow()) lowBatterySleep();
+    bool wasLow = rtcLowBattery;
+    rtcLowBattery = false;
+
+    loadCache();                                           // events, weather and the data time
+    for (int i = 0; i < F_COUNT; i++) {
+        fields[i].text = rtcText[i];
+        fields[i].gray = rtcGray[i];
+        fields[i].dirty = false;
+    }
+    haveBssid = rtcHaveBssid;
+    wifiChannel = rtcWifiChannel;
+    memcpy(wifiBssid, rtcWifiBssid, 6);
+    lastRssi = rtcLastRssi;
+
+    if (waitOnline(10000)) {
+        doFetch();
+        if (failSinceMs) {                                 // one retry: the first requests after connecting may fail
+            delay(1500);
+            doFetch();
+        }
+        reportBattery();
+    } else {
+        wifiLostSinceMs = millis();
+        haveBssid = false;                                 // next time scan for the AP again
+        Serial.println("[Power] refresh without WiFi");
+    }
+    if (wifiOn) wifiStop();
+
+    struct tm t;
+    if (timeValid(t)) updateClockFields(t);
+    updateStatusAndStaleness();
+
+    time_t now = time(nullptr);
+    int changed = 0;
+    for (int i = 0; i < F_COUNT; i++) changed += fields[i].dirty;
+    Serial.printf("[Power] refresh: %d field(s) changed, battery %.2f V\n", changed, battVolt);
+    if (wasLow || now - rtcLastFullTs >= (time_t)FULL_REFRESH_EVERY_S) {
+        drawFull();
+        rtcLastFullTs = now;
+    } else {
+        drawDirty();                                       // partial refresh of the changed fields only
+    }
+    saveScreenToRtc();
+    goDeepSleep(secondsToNextRefresh());
 }
 
 // ---------- Serial screenshot (development) ----------
@@ -1759,6 +1850,15 @@ static int pollSerialCommand()
             } else if (l == "ps 1" || l == "ps 0" || l == "ps auto") {   // force power saving on / off (testing)
                 powerSaveOverride = (l == "ps auto") ? -1 : (l == "ps 1");
                 Serial.printf("[Power] power saving: %s\n", l.c_str() + 3);
+            } else if (l.startsWith("sleep ")) {                        // deep sleep for N s (testing)
+                uint32_t n = (uint32_t)l.substring(6).toInt();
+                if (n >= 5) {
+                    sleepImage = true;
+                    updateStatusAndStaleness();
+                    drawDirty();
+                    saveScreenToRtc();
+                    goDeepSleep(n);
+                }
             }
         } else if (serialLine.length() < 32) {
             serialLine += c;
@@ -1789,6 +1889,8 @@ void setup()
     Serial.println("\nEPD47 Home Assistant desk display");
 
     setupWatchdog();
+    gpio_hold_dis((gpio_num_t)TOUCH_INT);                  // held low during deep sleep (GT911 asleep)
+    gpio_deep_sleep_hold_dis();
     epd_init();
 
     fb = (uint8_t *)ps_malloc(EPD_WIDTH * EPD_HEIGHT / 2);
@@ -1805,12 +1907,45 @@ void setup()
         return;
     }
 
+    configTzTime(TZ_INFO, NTP_1, NTP_2);                  // local time zone; the RTC keeps the time in deep sleep
+
+    // Wake-up from deep sleep: count the sleep, then a quick refresh (timer) or the full UI (button)
+    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    Serial.printf("[Power] reset reason %d, wake cause %d, rtc %s, timer wakes %lu\n", (int)esp_reset_reason(),
+                  (int)cause, rtcMagic == RTC_MAGIC ? "ok" : "empty", (unsigned long)rtcTimerWakes);
+    bool fromDeepSleep = rtcMagic == RTC_MAGIC || rtcLowBattery;
+    if (fromDeepSleep && (cause == ESP_SLEEP_WAKEUP_TIMER || cause == ESP_SLEEP_WAKEUP_EXT1)) {
+        time_t now = time(nullptr);
+        if (rtcSleepStartTs && now > rtcSleepStartTs) rtcSleepMs += (uint64_t)(now - rtcSleepStartTs) * 1000ULL;
+        powerSave = !Serial.isPlugged();
+        Serial.printf("[Power] woken by %s\n", cause == ESP_SLEEP_WAKEUP_TIMER ? "timer" : "button");
+        if (cause == ESP_SLEEP_WAKEUP_TIMER) timerRefresh();   // does not return
+        rtcButtonWakes++;
+    } else {
+        rtcResetReason = (int)esp_reset_reason();            // 1 power-on, 3 software, 4 panic, 9 brownout ...
+        rtcSleepMs = rtcAwakeMs = 0;                         // power-on / reset: start the statistics afresh
+        rtcTimerWakes = rtcButtonWakes = 0;
+        rtcLowBattery = false;
+    }
+    if (rtcMagic == RTC_MAGIC) {                              // fast reconnect with the remembered AP
+        haveBssid = rtcHaveBssid;
+        wifiChannel = rtcWifiChannel;
+        memcpy(wifiBssid, rtcWifiBssid, 6);
+    }
+    powerSave = powerSaveOverride >= 0 ? powerSaveOverride == 1 : !Serial.isPlugged();
+    updateBattery();
+    if (batteryTooLow()) lowBatterySleep();
+    rtcLowBattery = false;
+
     // Show last known data straight away (grayed out until confirmed fresh)
     loadCache();
 
     Serial.printf("Connecting to WiFi: %s (CPU %lu MHz)\n", WIFI_SSID, (unsigned long)getCpuFrequencyMhz());
-    if (!waitOnline(20000)) { Serial.println("WiFi connect failed"); wifiLostSinceMs = wifiFailMs = millis(); }
-    configTzTime(TZ_INFO, NTP_1, NTP_2);
+    if (!waitOnline(20000)) {
+        Serial.println("WiFi connect failed");
+        wifiLostSinceMs = wifiFailMs = millis();
+        haveBssid = false;                                 // next attempt scans for the AP again
+    }
 
     struct tm t;
     for (int i = 0; i < 20 && WiFi.status() == WL_CONNECTED && !timeValid(t); i++) delay(250);   // NTP up to ~5 s
@@ -1821,11 +1956,13 @@ void setup()
     }
 
     touchOk = initTouch();
+    touchStarted = touchOk;
+    rtcTouchOk = touchOk;
 
-    updateBattery();
     doFetch();
     reportBattery();
     drawFull();
+    rtcLastFullTs = time(nullptr);
 }
 
 void loop()
@@ -1934,6 +2071,7 @@ void loop()
     if (now - lastBattRead >= BATT_READ_MS) {
         int before = battPct;
         updateBattery();
+        if (batteryTooLow()) lowBatterySleep();
         if ((before <= BATT_LOW_PCT) != (battPct <= BATT_LOW_PCT)) updateStatusAndStaleness();
     }
     // HA data (the battery report rides along, so WiFi is not switched on just for it)
@@ -1953,7 +2091,14 @@ void loop()
     if (full) drawFull();
     else drawDirty();
 
-    trackTouchInt();
-    maybeLightSleep();
+    // Battery: deep sleep after a minute on screen 1 without touch (not while data is being fetched)
+    if (powerSave && screen == SCREEN_INFO && millis() - lastInteractionMs >= DEEP_SLEEP_IDLE_MS &&
+        !(fetchDue && wifiOn)) {
+        sleepImage = true;
+        updateStatusAndStaleness();
+        drawDirty();
+        saveScreenToRtc();
+        goDeepSleep(secondsToNextRefresh());
+    }
     delay(20);   // short tick (touch is polled every TOUCH_POLL_MS)
 }

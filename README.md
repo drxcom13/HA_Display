@@ -90,18 +90,19 @@ Parametry (`STALE_AFTER_S`, `WIFI_RESTART_AFTER_MS`, `RETRY_INTERVALS_MS`, `WDT_
 - Napięcie jest mierzone co minutę na GPIO14 (dzielnik 1:2, na czas pomiaru włączane jest zasilanie ekranu POWER_EN) i uśredniane. Procent wynika z krzywej rozładowania ogniwa Li-ion: 4,20 V = 100%, 3,70 V ≈ 28%, 3,30 V = 0%.
 - **Na ekranie:** ikona baterii i procent w linii statusu ekranu głównego, zaraz za „sygnał WiFi …”. Wskaźnik odświeża się dopiero przy zmianie o co najmniej 2%, żeby e-papier nie migał.
 - **Słaba bateria (≤15%, `BATT_LOW_PCT`):** procent jest pogrubiony, a linia statusu zaczyna się od „Słaba bateria!”.
-- **Home Assistant:** co 5 min, razem z pobraniem danych, urządzenie wysyła encję `sensor.ha_display_battery` (procent, `device_class: battery`, atrybut `voltage`) ze statystyką od poprzedniego raportu: `sleep_pct` (procent czasu w uśpieniu), `wifi_on_pct` (procent czasu z włączonym WiFi), `touch_wakes` (wybudzenia dotykiem) i `power_save`. Encja istnieje, dopóki wyświetlacz ją wysyła. Po restarcie HA pojawi się ponownie po najbliższym raporcie.
+- **Home Assistant:** razem z każdym pobraniem danych (w uśpieniu co godzinę) urządzenie wysyła encję `sensor.ha_display_battery` (procent, `device_class: battery`, atrybut `voltage`) ze statystyką zasilania – patrz „Oszczędzanie energii”. Encja istnieje, dopóki wyświetlacz ją wysyła. Po restarcie HA pojawi się ponownie po najbliższym raporcie.
 - Przy zasilaniu z USB odczyt pokazuje napięcie ładowania, czyli zwykle 95–100%.
 
-### Oszczędzanie energii
+### Oszczędzanie energii (bateria 1000 mAh)
 
-Na baterii wyświetlacz przez większość czasu śpi, a funkcje zostają te same:
-- **Procesor 80 MHz** (`CPU_MHZ`) zamiast 240 MHz.
-- **WiFi tylko wtedy, gdy jest potrzebne:** na pobranie danych co 5 min (raport baterii idzie przy okazji), na ekranach Sterowanie, Rolety i Energia oraz przez 30 s po dotknięciu ekranu (`ONLINE_AFTER_TOUCH_MS`). Połączenie trwa ok. 1 s, bo urządzenie pamięta kanał i BSSID routera.
-- **Lekkie uśpienie na ekranie Info,** gdy WiFi jest wyłączone: do następnej minuty, pobrania danych albo dotyku. Dotyk budzi płytkę przez pin przerwania GT911 (GPIO47). Pamięć, obraz i czas zostają zachowane.
-- **Stuknięcie w roletę lub światło** czeka do 6 s na połączenie (`ACTION_WAIT_ONLINE_MS`), więc zwykle zadziała ok. 1 s później niż przy stałym WiFi.
-- **Linia statusu** pokazuje sygnał WiFi słownie („dobry / średni / słaby”) zamiast dBm, więc nie odświeża się co minutę.
-- **Z podłączonym komputerem** (dane po USB, nie sama ładowarka) oszczędzanie jest wyłączone, żeby działał log i zrzuty ekranu. Polecenie `ps 1` na porcie szeregowym wymusza oszczędzanie, `ps 0` je wyłącza, `ps auto` przywraca tryb automatyczny. Gdy płytka śpi, port USB nie odpowiada: wtedy pomaga stuknięcie w ekran albo przycisk RESET.
+Pomiar w HA (2–10.12) pokazał, że przy samym lekkim uśpieniu bateria wystarczała na ok. **11 h** (średnio ok. 90 mA). Dlatego na baterii wyświetlacz przez większość czasu jest w **głębokim uśpieniu** (producent podaje ok. 380 µA), a obraz zostaje na e-papierze bez zasilania:
+- **Po minucie bez dotyku na ekranie Info** (`DEEP_SLEEP_IDLE_MS`) płytka zasypia. Linia statusu pokazuje wtedy „Uśpiony, naciśnij przycisk · dane HH:MM”.
+- **Co godzinę, o pełnej godzinie** (`DEEP_SLEEP_REFRESH_MIN`, także o północy, więc data zmienia się od razu) płytka budzi się na kilka sekund: łączy się z WiFi, pobiera dane, wysyła raport baterii, przerysowuje tylko zmienione pola i znów zasypia. Co 6 h robi pełne odświeżenie ekranu (ghosting).
+- **Przycisk KEY (S4, IO21)** budzi pełną obsługę z dotykiem i wszystkimi ekranami. RST też działa (pełny restart). Dotyk nie budzi płytki, bo pin przerwania GT911 nie jest pinem RTC. BOOT (IO0) nie służy do budzenia.
+- **Ochrona baterii:** poniżej 3,30 V (`BATT_CUTOFF_V`) ekran pokazuje „Naładuj baterię”, a płytka śpi i co godzinę sprawdza napięcie. Wraca do pracy od 3,50 V (`BATT_RESUME_V`). Wcześniej bateria rozładowywała się do 2,8–2,9 V.
+- **W trakcie pracy:** procesor 80 MHz, WiFi tylko na czas zapytań do HA (ekrany 2–4, 30 s po dotyku, pobranie danych), bez trybu oszczędzania radia (przy -70 dBm gubił pakiety).
+- **Z komputerem na USB** (dane, nie sama ładowarka) płytka nie zasypia, żeby działał log i wgrywanie. Polecenia na porcie szeregowym: `ps 1` / `ps 0` / `ps auto` (wymuszenie trybu baterii), `sleep N` (głębokie uśpienie na N s, test). W uśpieniu port USB znika – obudź płytkę przyciskiem KEY albo RST.
+- **Raport w HA** (`sensor.ha_display_battery`, przy każdym pobraniu danych): `voltage`, `power_save`, `sleep_pct` (procent czasu w głębokim uśpieniu), `timer_wakes`, `button_wakes`, `last_reset` (powód ostatniego resetu: 1 włączenie, 3 programowy, 4 błąd programu, 9 spadek napięcia).
 
 ### Cztery ekrany i sterowanie (dotyk)
 
@@ -162,4 +163,5 @@ Jeśli kontroler dotyku nie zostanie wykryty, ikony się nie rysują i dostępny
 
 - [x] **Kafelki rolet** (▲ ■ ▼, wyróżnione grupy), grupy dół / góra / wszystkie jako pomocnicy w HA, osobny ekran z dużymi przyciskami.
 - [x] **Ekran energii:** bilans dnia (produkcja PV, zużycie, pobór i oddanie) i wykres godzinowy.
-- [x] **Oszczędzanie energii:** 80 MHz, WiFi na żądanie, lekkie uśpienie z budzeniem dotykiem. Do sprawdzenia: czas pracy na baterii (atrybuty `sleep_pct` / `wifi_on_pct` w HA).
+- [x] **Oszczędzanie energii:** głębokie uśpienie z budzeniem przyciskiem KEY i odświeżaniem co godzinę, ochrona baterii przy 3,3 V.
+- [ ] **Zmierzyć czas pracy na baterii** z głębokim uśpieniem (historia `sensor.ha_display_battery` w HA).
